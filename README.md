@@ -36,16 +36,16 @@ Deployable SAR ship detectors are calibrated in floating point but executed on f
 
 ## Key Results at a Glance
 
-| Claim | Number | Evidence |
+| Claim | Number | Paper section |
 |---|---|---|
-| mAP is blind to the tail | ΔmAP50 = −0.29 pt vs $R=1.03$ (95% CI contains 1) | E0 / Table 1 |
-| Transport vs no-conversion | 0.03–0.08 dex vs 0.57–2.56 dex (3–366×) | E5 / Tables 6a–6c |
-| Integer determinism | bit-exact rate 1.0; cross-implementation disagreement 5.8×10⁻⁴ | E3 / Table 4 |
-| Thermal stability | 40 min continuous load, P99 spread 0.69%/1.76% (INT8/FP16), $P_{fa}$ zero drift over 8 windows | E6 / Table 7 |
-| Load coupling | per-scene quantiles cut rough-sea candidate load 4.7–4.9× ($n_{rough}=35$); decision layer 0.024 ms | E7 / Table 8 |
-| Compatibility | $P_d$ 0.989 ≈ 2× grid-tuned CA-CFAR (0.498); $R=1.0$; ΔmAP −0.29 | E8 / Table 9 |
-| Second dataset | HRSID (Gaofen-3): INT8 global mode $P_d$ 0.980 vs tuned CA-CFAR 0.774, $P_{fa}$ $1.015\alpha$ | E8 / Table 9d |
-| Error-bound coverage | 12/12 error levels bound_holds (gauss + t3) | E1 / Fig. 4 |
+| mAP is blind to the tail | ΔmAP50 = −0.29 pt vs $R=1.0255$ | §4.2 |
+| Threshold transport | converted: 676 background crossings vs 229,857 when reusing old codes ($P_{fa}$ 0.3656 ≈ 366× nominal); $D_{fa}$ 0.03–0.08 dex vs 2.56 dex | §4.4 / Tables 8–9 |
+| Integer determinism | bit-exact rate 1.0; cross-implementation disagreement 5.8×10⁻⁴ | §4.3 |
+| Thermal stability | 40 min continuous replay, P99 max drift 0.69%/1.76% (INT8/FP16), 8 windows zero alarm-count change | §4.5 / Tables 10–11 |
+| Load coupling | per-image quantiles cut high-texture candidate load 4.67×/4.93×; decision layer 0.024 ms; INT8 speedup 1.31× | §4.5 / Table 14 |
+| Compatibility | $P_d$ 0.987–0.989 vs 0.498 grid-tuned CA-CFAR; ΔmAP −0.29 | §4.6 / Tables 15–16 |
+| Second dataset | HRSID (Gaofen-3): INT8 global $P_d$ 0.980 vs tuned CA-CFAR 0.774, $P_{fa}$ $1.015\alpha$ | §4.6 / Table 19 |
+| Bound & scaling | Prop. 2 closed-form bound and $\Delta\ln P_{fa}\sim\varepsilon_\sigma^2$ scaling verified | §4.3 |
 
 ## Method Overview
 
@@ -145,20 +145,20 @@ python asc-sar/deploy/acl_infer.py       # board inference + score dumps
 
 Every script writes its outputs under `code/results/<exp>/` (CSV + JSON + MD triplets). No board is required for E0/E1/E4/E9 (dumps or synthetic data); E2/E3/E5/E6/E7/E8 consume the provided board dumps.
 
-| Experiment | Script | Output folder | What it shows |
+| Experiment | Script | Output folder | Paper section |
 |---|---|---|---|
-| E0 existence | `run_e0.py` | `code/results/e0/` | quantization itself is safe; mAP vs $P_{fa}$ decoupling |
-| E1 error bound | `run_e1.py` | `code/results/e1/` | Prop. 2 closed-form bound holds on all error levels |
-| E2 saturation audit | `run_e2.py` | `code/results/e2/` | score layer never saturates (int32 lattice) |
-| E3 bit-exact / cross-impl | `run_e3.py` | `code/results/e3/` | A1 holds; A2 disagreement ≈ 5.8×10⁻⁴ |
-| E4 σ-granularity | `run_e4.py` | `code/results/e4/` | $\Delta\ln P_{fa}\sim\varepsilon_\sigma^2$ scaling law |
-| E5 threshold transport | `run_e5.py` | `code/results/e5*/` | transport vs no-conversion vs oracle (the core C1 evidence) |
-| E6 thermal stability | `run_e6.py` | `code/results/e6/` | 40 min, 8 windows, P99 spread 0.69%/1.76% |
-| E7 load coupling | `run_e7.py` | `code/results/e7/` | per-scene quantiles → 4.7–4.9× candidate reduction |
-| E8 compatibility | `run_e8.py` | `code/results/e8/` | $P_d$ 0.989 ≈ 2× grid-tuned CA-CFAR, $R=1.0$ |
-| E8 SOTA re-run | `run_e8_sota.py` | `code/results/e8_sota/` | same-split re-training of 5 detectors |
-| E8 HRSID | `run_e8_hrsid.py` | `code/results/e8_hrsid/` | Table 9d: second-dataset confirmation |
-| E9 ablation | `run_e9.py` | `code/results/e9/` | keep-ratio, calibration size, mode split, $h_0$, stratification |
+| E0 existence | `run_e0.py` | `code/results/e0/` | §4.2 quantization itself is safe; mAP vs $P_{fa}$ decoupling |
+| E1 error bound | `run_e1.py` | `code/results/e1/` | §4.3 Prop. 2 closed-form bound holds on all error levels |
+| E2 saturation audit | `run_e2.py` | `code/results/e2/` | §4.3 score layer never saturates (int32 lattice) |
+| E3 bit-exact / cross-impl | `run_e3.py` | `code/results/e3/` | §4.3 A1 holds; A2 disagreement ≈ 5.8×10⁻⁴ |
+| E4 σ-granularity | `run_e4.py` | `code/results/e4/` | §4.3 $\Delta\ln P_{fa}\sim\varepsilon_\sigma^2$ scaling law |
+| E5 threshold transport | `run_e5.py` | `code/results/e5*/` | §4.4 transport vs reuse vs oracle (the core C1 evidence) |
+| E6 thermal stability | `run_e6.py` | `code/results/e6/` | §4.5 40 min, 8 windows, P99 drift 0.69%/1.76% |
+| E7 load coupling | `run_e7.py` | `code/results/e7/` | §4.5 per-image quantiles → 4.67×/4.93× candidate reduction |
+| E8 compatibility | `run_e8.py` | `code/results/e8/` | §4.6 $P_d$ ≈ 2× grid-tuned CA-CFAR |
+| E8 SOTA re-run | `run_e8_sota.py` | `code/results/e8_sota/` | §4.6 same-split re-training of 5 detectors |
+| E8 HRSID | `run_e8_hrsid.py` | `code/results/e8_hrsid/` | §4.6 Table 19: second-dataset confirmation |
+| E9 ablation | `run_e9.py` | `code/results/e9/` | §4.7 keep-ratio, calibration size, mode split, $h_0$, stratification |
 
 ### 5. Rebuild the paper
 
