@@ -42,13 +42,13 @@ On top of this, an integer threshold can be transported across configurations as
 This capability is nowhere definable on floating-point GPUs: the transport rule is a pure function between integer lattices, which requires the conjunction of ``the same .om is bit-reproducible'' and ``scales are readable at compile time'', and a floating-point pipeline has no global lattice carrying the decision threshold (Section~\ref{sec:transport}).
 \item \textbf{C2: a division-free integer decision layer.}
 The decision $(s-\mu)/\sigma>\lambda$ is cross-multiplied into a 64-bit integer comparison (Eq.~\eqref{eq:int-decision}), with no division, no floating point, and no sorting; combined with a histogram-based integer quantile estimator, calibration is an $O(n)$ single pass.
-Decision and inference are fused into a single static graph, and the host only performs DMA --- the measured decision-layer cost of 0.024~ms is two orders of magnitude below the 3~ms budget (Section~\ref{sec:e7}).
+Decision and inference are fused into a single static graph, and the host only performs DMA --- the 0.024~ms decision-layer value is a host-simulated upper bound, not an on-board kernel measurement (Section~\ref{sec:e7}).
 \item \textbf{C3: five measurement groups that only a fixed-point board can provide.}
 Saturation audit (E2), cross-implementation decision differences with bit-exact reproduction (E3), threshold transport (E5), a 40-minute thermal steady state (E6), and the false-alarm$\to$load coupling (E7).
-These numbers are meaningless in a pure-GPU experiment --- ``zero $\Pfa$ drift over 40 minutes of thermal steady state'' is a theorem, not a coincidence, only on integer-deterministic hardware.
+The fixed-frame $\Pfa$ constancy is a determinism sanity check, not independent thermal evidence.
 \end{itemize}
 
-On the Atlas 200I DK A2, all measurements tell a consistent story: after transport, $\Pfa$ hugs $\alpha$ (drift 0.046--0.111 dex, versus up to 2.55 dex without conversion); over 40 minutes of continuous load $\Pfa$ is constant per window with a P99 cross-window spread of 0.69\% (INT8 rerun) / 1.76\% (sensor-instrumented FP16 run); the candidate load under rough seas drops 4.7--4.9$\times$, and INT8 runs $1.31\times$ faster than FP16; end-to-end detection is unharmed ($P_d$ 0.991 vs 0.139 for pixel-domain CA-CFAR, mAP loss of only 0.29 points).
+On the Atlas 200I DK A2, all measurements tell a consistent story: after transport, $\Pfa$ hugs $\alpha$ (drift 0.046--0.111 dex, versus up to 2.55 dex without conversion); over 40 minutes of continuous load the P99 cross-window spread is 0.69\% (INT8 rerun) / 1.76\% (sensor-instrumented FP16 run), while fixed-frame $\Pfa$ constancy serves only as a determinism check; the candidate load under rough seas drops 4.7--4.9$\times$, and INT8 runs $1.31\times$ faster than FP16; end-to-end detection is unharmed ($P_d$ 0.991 vs 0.139 for pixel-domain CA-CFAR, mAP loss of only 0.29 points).
 
 \textbf{We do not propose a new detector; we make existing detectors dare to promise their false-alarm rate on fixed-point hardware.}
 

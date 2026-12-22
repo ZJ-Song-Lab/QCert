@@ -22,7 +22,8 @@ from matplotlib.patches import Rectangle
 
 CODE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE))
-from qcert.pfa_eval import boxes_to_letterbox, build_omega, calibrate_lambda, cell_centers  # noqa: E402
+from qcert.pfa_eval import (boxes_to_letterbox, build_omega, calibrate_lambda,  # noqa: E402
+                            cell_centers, content_mask)
 
 RES = CODE / "results"
 ASC = CODE.parent / "asc-sar"
@@ -40,7 +41,9 @@ plt.rcParams.update({
     "axes.spines.top": False, "axes.spines.right": False,
     "axes.spines.bottom": False, "axes.spines.left": False,
     "figure.dpi": 300, "savefig.dpi": 300, "savefig.bbox": "tight",
-    "font.family": "DejaVu Sans",
+    "figure.facecolor": "white", "savefig.facecolor": "white",
+    "savefig.edgecolor": "none", "savefig.transparent": False,
+    "font.family": "Times New Roman", "font.serif": ["Times New Roman"], "mathtext.fontset": "stix", "pdf.fonttype": 42, "ps.fonttype": 42,
 })
 
 ALPHA = 1e-3
@@ -60,6 +63,22 @@ def load_dump(npz_path):
     d = np.load(npz_path)
     meta = json.loads(str(d["meta"]))
     return d, meta
+
+
+def content_extent(meta):
+    """letterbox 内容区（SAR 原图投影）的 imshow extent=(left,right,bottom,top)（y 轴向下）。"""
+    iw, ih = float(meta["iw"]), float(meta["ih"])
+    r = float(meta["ratio"]); px, py = (float(v) for v in meta["pad"])
+    return (px, px + iw * r, py + ih * r, py)
+
+
+def content_view(ax, meta):
+    """axes 裁到 letterbox 内容区并 aspect='auto'：所有 SAR 面板严格同尺寸，
+    不显示 letterbox padding；标注坐标与 imshow extent 一致变换，无错位。"""
+    x0, x1, y1, y0 = content_extent(meta)
+    ax.set_xlim(x0, x1); ax.set_ylim(y1, y0)
+    ax.set_aspect("auto")
+    return (x0, x1, y1, y0)
 
 
 def grid_of(prob, head_sizes, k):
@@ -113,41 +132,41 @@ def sample_det():
         centers = cell_centers(d["head_sizes"], imgsz)
         boxes = np.asarray(meta.get("boxes", []), dtype=float).reshape(-1, 4)
         lb = boxes_to_letterbox(boxes, meta) if len(boxes) else None
+        valid = content_mask(centers, meta)  # 仅 letterbox 内容区（排除 padding）
         mc, mm, info = build_omega(centers, lb, guard_px=GUARD_PX,
-                                   block_px=BLOCK_PX, keep=KEEP)
+                                   block_px=BLOCK_PX, keep=KEEP, valid_mask=valid)
         lam = calibrate_lambda(z, mc, ALPHA)
-        alarm = z > lam
+        alarm = (z > lam) & valid
         hit = near_boxes(centers, lb, GUARD_PX) & alarm
 
-        iw, ih = int(meta["iw"]), int(meta["ih"])
-        ratio = float(meta["ratio"]); px, py = (float(v) for v in meta["pad"])
-        # letterbox 统一显示：所有 SAR 场景投影到同一 640x640 画布
-        ax.imshow(plt.imread(SSDD_IMG / f"{stem}.jpg"), cmap="gray",
-                  extent=(px, px + iw * ratio, py + ih * ratio, py))
-        # GT 框（letterbox 坐标）
+        # 统一尺寸：axes 裁到内容区（不含 letterbox padding），aspect='auto'
+        ext = content_view(ax, meta)
+        ax.imshow(plt.imread(SSDD_IMG / f"{stem}.jpg"), cmap="gray", extent=ext,
+                  aspect="auto", zorder=0)
+        # GT 框（letterbox 坐标，随 extent 一致变换）
         for b in (lb if lb is not None else []):
             ax.add_patch(Rectangle((b[0], b[1]), b[2] - b[0], b[3] - b[1],
-                                   fill=False, ec=C_ACC, lw=0.7))
-        # 告警点：命中=绿，虚警=红（centers 本就是 letterbox 坐标）
+                                   fill=False, ec=C_ACC, lw=0.7, zorder=2))
+        # 告警点：命中=绿，虚警=红（仅内容区）
         fp = alarm & ~hit
-        ax.scatter(centers[fp, 0], centers[fp, 1], s=14, marker="x", c=C_RED,
-                   lw=0.9, zorder=3)
-        ax.scatter(centers[hit, 0], centers[hit, 1], s=10, c=C_ACC, zorder=4,
-                   edgecolors="none")
-        n_fp = int(fp.sum())
-        ax.set_title(f"({letter}) {stem}: {len(boxes)} GT, "
-                     f"{int(alarm.sum())} alarms ({n_fp} FP)", fontsize=8)
-        ax.set_xlim(0, 640); ax.set_ylim(640, 0)
+        ax.scatter(centers[fp, 0], centers[fp, 1], s=8, marker="x", c=C_RED,
+                   lw=0.9, zorder=3, clip_on=True)
+        ax.scatter(centers[hit, 0], centers[hit, 1], s=6, c=C_ACC, zorder=4,
+                   edgecolors="none", clip_on=True)
+        ax.set_title(f"({letter}): {len(boxes)} GT, "
+                     f"{int(alarm.sum())} alarms ({int(fp.sum())} FP)", fontsize=8)
         ax.set_xticks([]); ax.set_yticks([])
         for s in ax.spines.values():
             s.set_visible(False)
     axes[0].scatter([], [], s=10, c=C_ACC, label="alarm on ship")
     axes[0].scatter([], [], s=14, marker="x", c=C_RED, label="false alarm")
     axes[0].plot([], [], c=C_ACC, lw=0.7, label="GT box")
-    axes[0].legend(loc="lower right", framealpha=0.85, fontsize=6.5)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="lower center",
+               ncol=3, frameon=False, fontsize=7, bbox_to_anchor=(0.5, 0.005))
     fig.suptitle(r"INT8 OM, per-scene $\lambda$ at $\alpha=10^{-3}$ "
-                 f"(guard {GUARD_PX:.0f}px, letterbox)", fontsize=8.5, y=1.0)
-    fig.tight_layout()
+                 f"(content region only, guard={GUARD_PX}px, block={BLOCK_PX:.0f}px)",
+                 fontsize=9)
+    fig.tight_layout(rect=[0, 0.10, 1, 0.91])
     save(fig, "sample_det")
 
 
@@ -167,24 +186,22 @@ def sample_heat():
     fig, axes = plt.subplots(2, 3, figsize=(7.4, 4.7))
     norm = PowerNorm(0.3, vmin=0.0, vmax=vmax)
     for j, (stem, img, g, meta) in enumerate(zip(stems, imgs, grids, metas)):
-        iw, ih = int(meta["iw"]), int(meta["ih"])
-        ratio = float(meta["ratio"]); px, py = (float(v) for v in meta["pad"])
+        ext = content_extent(meta)
         for i, ax in enumerate((axes[0, j], axes[1, j])):
             ax.set_xticks([]); ax.set_yticks([])
-            ax.set_xlim(0, 640); ax.set_ylim(640, 0)
+            content_view(ax, meta)  # 裁到内容区、统一面板尺寸
             for s in ax.spines.values():
                 s.set_visible(False)
+            ax.imshow(img, cmap="gray", extent=ext, aspect="auto")
             if i == 0:
-                ax.imshow(img, cmap="gray", extent=(px, px + iw * ratio,
-                                                     py + ih * ratio, py))
-                ax.set_title(f"({'abc'[j]}) {stem} (sea {j + 1})", fontsize=8.5)
+                ax.set_title(f"({'abc'[j]}) (sea {j + 1})", fontsize=8.5)
                 if j == 0:
                     ax.set_ylabel("raw SAR input", fontsize=8)
             else:
-                ax.imshow(img, cmap="gray", extent=(px, px + iw * ratio,
-                                                     py + ih * ratio, py))
+                # 分数网格覆盖整个 640 画布，extent 保持画布坐标，由 axes 裁剪
                 im = ax.imshow(g, cmap="inferno", norm=norm, alpha=0.55,
-                               extent=(0, 640, 640, 0), interpolation="bilinear")
+                               extent=(0, 640, 640, 0), aspect="auto",
+                               interpolation="bilinear")
                 if j == 0:
                     ax.set_ylabel("score field $s(u)$, head 1", fontsize=8)
     cb = fig.colorbar(im, ax=axes, shrink=0.85, pad=0.015)
@@ -264,8 +281,9 @@ def _e5s1_scene(stem, spec_old, spec_new):
     centers = cell_centers(dA["head_sizes"], int(mA.get("imgsz", 640)))
     boxes = np.asarray(mA.get("boxes", []), dtype=float).reshape(-1, 4)
     lb = boxes_to_letterbox(boxes, mA) if len(boxes) else None
+    valid = content_mask(centers, mA)  # 仅 letterbox 内容区（排除 padding）
     mc, mm, info = build_omega(centers, lb, guard_px=GUARD_PX,
-                               block_px=BLOCK_PX, keep=KEEP)
+                               block_px=BLOCK_PX, keep=KEEP, valid_mask=valid)
     sA = _logit_prob(dA["prob"])
     sB = _logit_prob(dB["prob"])
     muA, sigA = _mu_sigma_blocks(sA, centers, BLOCK_PX)
@@ -285,7 +303,7 @@ def _e5s1_scene(stem, spec_old, spec_new):
         "recal": calibrate_lambda(zB, mc, ALPHA),
     }
     hits = {k: int((zB[mm] > v).sum()) for k, v in lams.items()}
-    return dict(stem=stem, meta=mA, centers=centers, boxes=boxes, mm=mm,
+    return dict(stem=stem, meta=mA, centers=centers, boxes=boxes, mm=mm, valid=valid,
                 zB=zB, lams=lams, hits=hits, n_meas=int(mm.sum()),
                 lam_z_old=float(lam_z_old), lam_int_old=lam_int_old,
                 lam_int_new=lam_int_new)
@@ -344,26 +362,24 @@ def sample_transport():
     for ax, key in zip(axes, order):
         sc = scenes[0]
         meta = sc["meta"]
-        alarm = sc["zB"] > sc["lams"][key]
+        alarm = (sc["zB"] > sc["lams"][key]) & sc["valid"]  # 仅内容区，padding 不画点
         lb = boxes_to_letterbox(sc["boxes"], meta) if len(sc["boxes"]) else None
         hit = near_boxes(sc["centers"], lb, GUARD_PX) & alarm
-        iw, ih = int(meta["iw"]), int(meta["ih"])
-        ratio = float(meta["ratio"]); px, py = (float(v) for v in meta["pad"])
-        # letterbox 统一显示（640x640 画布）
+        # 统一尺寸：裁到内容区（不含 letterbox padding）
+        ext = content_view(ax, meta)
         ax.imshow(plt.imread(SSDD_IMG / f"{sc['stem']}.jpg"), cmap="gray",
-                  extent=(px, px + iw * ratio, py + ih * ratio, py))
+                  extent=ext, aspect="auto", zorder=0)
         for b in (lb if lb is not None else []):
             ax.add_patch(Rectangle((b[0], b[1]), b[2] - b[0], b[3] - b[1],
-                                   fill=False, ec=C_ACC, lw=0.5))
+                                   fill=False, ec=C_ACC, lw=0.5, zorder=2))
         fp = alarm & ~hit
-        ax.scatter(sc["centers"][fp, 0], sc["centers"][fp, 1], s=14,
-                   marker="x", c=C_RED, lw=0.9, zorder=3)
-        ax.scatter(sc["centers"][hit, 0], sc["centers"][hit, 1], s=10, c=C_ACC,
-                   zorder=4, edgecolors="none")
+        ax.scatter(sc["centers"][fp, 0], sc["centers"][fp, 1], s=8,
+                   marker="x", c=C_RED, lw=0.9, zorder=3, clip_on=True)
+        ax.scatter(sc["centers"][hit, 0], sc["centers"][hit, 1], s=6, c=C_ACC,
+                   zorder=4, edgecolors="none", clip_on=True)
         h, n = sc["hits"][key], sc["n_meas"]
         ax.set_title(f"{titles[key]}\n"
                      r"$P_{fa}$=" + f"{h / n:.2e} ({h}/{n})", fontsize=8)
-        ax.set_xlim(0, 640); ax.set_ylim(640, 0)
         ax.set_xticks([]); ax.set_yticks([])
     s = _json.load(open(RES / "e5_s1" / "summary.json", encoding="utf-8"))["rows"][0]
     fig.suptitle(f"E5 setting 1 (A$\\to$B, 232 scenes): pooled $P_{{fa}}$ "
@@ -381,17 +397,16 @@ def sample_omega():
     centers = cell_centers(d["head_sizes"], int(meta.get("imgsz", 640)))
     boxes = np.asarray(meta.get("boxes", []), dtype=float).reshape(-1, 4)
     lb = boxes_to_letterbox(boxes, meta)
+    valid = content_mask(centers, meta)
     mc, mm, info = build_omega(centers, lb, guard_px=GUARD_PX,
-                               block_px=BLOCK_PX, keep=KEEP)
-    iw, ih = int(meta["iw"]), int(meta["ih"])
-    ratio = float(meta["ratio"]); px, py = (float(v) for v in meta["pad"])
-    guard = near_boxes(centers, lb, GUARD_PX)
+                               block_px=BLOCK_PX, keep=KEEP, valid_mask=valid)
+    guard = near_boxes(centers, lb, GUARD_PX) & valid
 
-    fig, ax = plt.subplots(figsize=(4.4, 4.3))
-    ax.imshow(plt.imread(SSDD_IMG / f"{stem}.jpg"), cmap="gray",
-              extent=(px, px + iw * ratio, py + ih * ratio, py))
-    ax.set_xlim(0, 640); ax.set_ylim(640, 0)
-    # 块网格（64px letterbox）
+    fig, ax = plt.subplots(figsize=(4.8, 4.1))
+    ext = content_view(ax, meta)  # 只显示内容区（padding 不进 Ω，也不画）
+    ax.imshow(plt.imread(SSDD_IMG / f"{stem}.jpg"), cmap="gray", extent=ext,
+              aspect="auto")
+    # 块网格（64px letterbox 画布坐标，axes 裁剪到内容区）
     for t in np.arange(0, 641, BLOCK_PX):
         ax.axhline(t, c=C_GRAY, lw=0.35, alpha=0.5)
         ax.axvline(t, c=C_GRAY, lw=0.35, alpha=0.5)
@@ -405,10 +420,13 @@ def sample_omega():
         ax.add_patch(Rectangle((b[0], b[1]), b[2] - b[0], b[3] - b[1],
                                fill=False, ec=C_ACC, lw=0.8))
     ax.set_xticks([]); ax.set_yticks([])
-    ax.legend(loc="lower right", framealpha=0.9, fontsize=7, handletextpad=0.1)
-    ax.set_title(f"Omega split, {stem} (letterbox 640, block "
-                 f"{BLOCK_PX:.0f}px, keep={KEEP})", fontsize=8.5)
-    fig.tight_layout()
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.035), ncol=3,
+              frameon=False, fontsize=6.5, handletextpad=0.2,
+              columnspacing=0.8)
+    ax.set_title(r"$\Omega$ split over the letterbox content region" + "\n"
+                 f"(block {BLOCK_PX:.0f}px, keep={KEEP}; padding excluded)",
+                 fontsize=8.5)
+    fig.tight_layout(rect=[0, 0.10, 1, 1])
     save(fig, "sample_omega")
 
 
@@ -424,8 +442,10 @@ def sample_ccdf():
             centers = cell_centers(d["head_sizes"], int(meta.get("imgsz", 640)))
             boxes = np.asarray(meta.get("boxes", []), dtype=float).reshape(-1, 4)
             lb = boxes_to_letterbox(boxes, meta) if len(boxes) else None
-            mask = ~near_boxes(centers, lb, GUARD_PX) if lb is not None \
+            valid = content_mask(centers, meta)  # 排除 letterbox padding
+            clutter = ~near_boxes(centers, lb, GUARD_PX) if lb is not None \
                 else np.ones(len(s), bool)
+            mask = clutter & valid
             vals.append(s[mask])
         v = np.sort(np.concatenate(vals))
         ccdf = 1.0 - np.arange(1, len(v) + 1) / (len(v) + 1)
@@ -487,8 +507,10 @@ def sample_intcode():
             centers = cell_centers(d["head_sizes"], int(meta.get("imgsz", 640)))
             boxes = np.asarray(meta.get("boxes", []), dtype=float).reshape(-1, 4)
             lb = boxes_to_letterbox(boxes, meta) if len(boxes) else None
-            mask = ~near_boxes(centers, lb, GUARD_PX) if lb is not None \
+            valid = content_mask(centers, meta)  # 排除 letterbox padding
+            clutter = ~near_boxes(centers, lb, GUARD_PX) if lb is not None \
                 else np.ones(len(d["s_q"]), bool)
+            mask = clutter & valid
             codes.append(d["s_q"][mask].astype(np.int64))
         c = np.concatenate(codes)
         axes[0].hist(c, bins=120, histtype="step", lw=1.1, color=colors[st],
@@ -508,8 +530,10 @@ def sample_intcode():
             centers = cell_centers(d["head_sizes"], int(meta.get("imgsz", 640)))
             boxes = np.asarray(meta.get("boxes", []), dtype=float).reshape(-1, 4)
             lb = boxes_to_letterbox(boxes, meta) if len(boxes) else None
-            mask = ~near_boxes(centers, lb, GUARD_PX) if lb is not None \
+            valid = content_mask(centers, meta)  # 排除 letterbox padding
+            clutter = ~near_boxes(centers, lb, GUARD_PX) if lb is not None \
                 else np.ones(len(d["s_q"]), bool)
+            mask = clutter & valid
             lg = logit_of(d)[mask]
             sub = lg[rng.choice(len(lg), size=min(4000, len(lg)), replace=False)]
             xs.append(sub)
@@ -722,28 +746,27 @@ def _plot_det_panel(ax, letter, stem, tag):
     centers = cell_centers(d["head_sizes"], imgsz)
     boxes = np.asarray(meta.get("boxes", []), dtype=float).reshape(-1, 4)
     lb = boxes_to_letterbox(boxes, meta) if len(boxes) else None
+    valid = content_mask(centers, meta)  # 仅 letterbox 内容区（排除 padding）
     mc, mm, info = build_omega(centers, lb, guard_px=GUARD_PX,
-                               block_px=BLOCK_PX, keep=KEEP)
+                               block_px=BLOCK_PX, keep=KEEP, valid_mask=valid)
     lam = calibrate_lambda(z, mc, ALPHA)
-    alarm = z > lam
+    alarm = (z > lam) & valid
     hit = near_boxes(centers, lb, GUARD_PX) & alarm
-    iw, ih = int(meta["iw"]), int(meta["ih"])
-    ratio = float(meta["ratio"]); px, py = (float(v) for v in meta["pad"])
-    # letterbox 统一显示（640x640 画布）
-    ax.imshow(plt.imread(SSDD_IMG / f"{stem}.jpg"), cmap="gray",
-              extent=(px, px + iw * ratio, py + ih * ratio, py))
+    # 统一尺寸：裁到内容区（不含 letterbox padding），aspect='auto'
+    ext = content_view(ax, meta)
+    ax.imshow(plt.imread(SSDD_IMG / f"{stem}.jpg"), cmap="gray", extent=ext,
+              aspect="auto", zorder=0)
     for b in (lb if lb is not None else []):
         ax.add_patch(Rectangle((b[0], b[1]), b[2] - b[0], b[3] - b[1],
-                               fill=False, ec=C_ACC, lw=0.7))
+                               fill=False, ec=C_ACC, lw=0.7, zorder=2))
     fp = alarm & ~hit
-    ax.scatter(centers[fp, 0], centers[fp, 1], s=12, marker="x", c=C_RED,
-               lw=0.8, zorder=3)
-    ax.scatter(centers[hit, 0], centers[hit, 1], s=9, c=C_ACC, zorder=4,
-               edgecolors="none")
-    ax.set_title(f"({letter}) {stem} {tag}: {len(boxes)} GT, "
+    ax.scatter(centers[fp, 0], centers[fp, 1], s=8, marker="x", c=C_RED,
+               lw=0.8, zorder=3, clip_on=True)
+    ax.scatter(centers[hit, 0], centers[hit, 1], s=6, c=C_ACC, zorder=4,
+               edgecolors="none", clip_on=True)
+    ax.set_title(f"({letter}) {tag}: {len(boxes)} GT, "
                  f"{int(alarm.sum())} alarms ({int(fp.sum())} FP)",
                  fontsize=8.5)
-    ax.set_xlim(0, 640); ax.set_ylim(640, 0)
     ax.set_xticks([]); ax.set_yticks([])
     for s in ax.spines.values():
         s.set_visible(False)
@@ -781,17 +804,18 @@ def sample_det_mosaic():
     print("det mosaic scenes:", [(p["stem"], p["n"], round(p["area"], 5))
                                  for p in picked])
 
-    fig, axes = plt.subplots(2, 3, figsize=(9.2, 6.5))
+    fig, axes = plt.subplots(2, 3, figsize=(9.6, 5.5))
     for k, (ax, p, tag) in enumerate(zip(axes.ravel(), picked, tags)):
         _plot_det_panel(ax, "abcdef"[k], p["stem"], tag)
     axes[0, 0].scatter([], [], s=9, c=C_ACC, label="alarm on ship")
     axes[0, 0].scatter([], [], s=12, marker="x", c=C_RED, label="false alarm")
     axes[0, 0].plot([], [], c=C_ACC, lw=0.7, label="GT box")
-    axes[0, 0].legend(loc="lower right", framealpha=0.85, fontsize=7.5)
+    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="lower center",
+               ncol=3, frameon=False, fontsize=8, bbox_to_anchor=(0.5, 0.005))
     fig.suptitle(r"INT8 OM, per-scene $\lambda$ at $\alpha=10^{-3}$: "
                  f"six typical SSDD scenes (guard {GUARD_PX:.0f}px)",
-                 fontsize=9, y=0.99)
-    fig.tight_layout()
+                 fontsize=9, y=0.995)
+    fig.tight_layout(rect=[0, 0.065, 1, 0.94])
     save(fig, "sample_det_mosaic")
 
 
@@ -827,42 +851,39 @@ def sample_transport_mosaic():
         scenes.append(sc)
 
     order = ["transport", "no_convert", "recal"]
-    fig, axes = plt.subplots(2, 3, figsize=(9.2, 6.5))
+    fig, axes = plt.subplots(2, 3, figsize=(9.6, 5.5))
     for i, (sc, row_ax) in enumerate(zip(scenes, axes)):
         meta = sc["meta"]
         lb = boxes_to_letterbox(sc["boxes"], meta) if len(sc["boxes"]) else None
-        iw, ih = int(meta["iw"]), int(meta["ih"])
-        ratio = float(meta["ratio"]); px, py = (float(v) for v in meta["pad"])
         for j, (ax, key) in enumerate(zip(row_ax, order)):
-            alarm = sc["zB"] > sc["lams"][key]
+            alarm = (sc["zB"] > sc["lams"][key]) & sc["valid"]  # 仅内容区
             hit = near_boxes(sc["centers"], lb, GUARD_PX) & alarm
-            # letterbox 统一显示（640x640 画布）
+            ext = content_view(ax, meta)
             ax.imshow(plt.imread(SSDD_IMG / f"{sc['stem']}.jpg"), cmap="gray",
-                      extent=(px, px + iw * ratio, py + ih * ratio, py))
+                      extent=ext, aspect="auto", zorder=0)
             for b in (lb if lb is not None else []):
                 ax.add_patch(Rectangle((b[0], b[1]), b[2] - b[0], b[3] - b[1],
-                                       fill=False, ec=C_ACC, lw=0.5))
+                                       fill=False, ec=C_ACC, lw=0.5, zorder=2))
             fp = alarm & ~hit
-            ax.scatter(sc["centers"][fp, 0], sc["centers"][fp, 1], s=12,
-                       marker="x", c=C_RED, lw=0.8, zorder=3)
-            ax.scatter(sc["centers"][hit, 0], sc["centers"][hit, 1], s=9,
-                       c=C_ACC, zorder=4, edgecolors="none")
+            ax.scatter(sc["centers"][fp, 0], sc["centers"][fp, 1], s=8,
+                       marker="x", c=C_RED, lw=0.8, zorder=3, clip_on=True)
+            ax.scatter(sc["centers"][hit, 0], sc["centers"][hit, 1], s=6,
+                       c=C_ACC, zorder=4, edgecolors="none", clip_on=True)
             h, n = sc["hits"][key], sc["n_meas"]
             sub = ("abcdef"[i * 3 + j])
-            ax.set_title(f"({sub}) {sc['stem']} " +
+            ax.set_title(f"({sub}) " +
                          {0: r"transported $\lambda_{int}$",
                           1: r"$\lambda_{int}$ reused",
                           2: "recalibrated (oracle)"}[j] +
                          "\n" + r"$P_{fa}$=" + f"{h / n:.2e} ({h}/{n})",
                          fontsize=8.5)
-            ax.set_xlim(0, 640); ax.set_ylim(640, 0)
             ax.set_xticks([]); ax.set_yticks([])
     s = _json.load(open(RES / "e5_s1" / "summary.json", encoding="utf-8"))["rows"][0]
     fig.suptitle(f"E5 setting 1 (A$\\to$B, 232 scenes): pooled $P_{{fa}}$ "
                  f"transport={s['pfa_transport']:.2e}, no-convert="
                  f"{s['pfa_no_convert']:.2e}, recal={s['pfa_recal']:.2e} "
-                 f"($\\alpha$={ALPHA:g})", fontsize=9, y=0.99)
-    fig.tight_layout()
+                 f"($\\alpha$={ALPHA:g})", fontsize=9, y=0.995)
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
     save(fig, "sample_transport_mosaic")
 
 
@@ -872,7 +893,7 @@ def sample_heat_mosaic():
     stems = [[sorted(STRESS_IMG.glob(f"{c}_*.jpg"))[k].stem
               for c in ("c1", "c2", "c3")] for k in range(2)]
     print("heat mosaic scenes:", stems)
-    fig, axes = plt.subplots(2, 3, figsize=(9.2, 6.2))
+    fig, axes = plt.subplots(2, 3, figsize=(9.6, 5.5))
     im = None
     vmax = 0.0
     for i in range(2):
@@ -880,26 +901,28 @@ def sample_heat_mosaic():
             stem = stems[i][j]
             d, meta = load_dump(CV3 / f"{stem}.npz")
             g = grid_of(d["prob"].astype(np.float64), d["head_sizes"], 1)
-            iw, ih = int(meta["iw"]), int(meta["ih"])
-            ratio = float(meta["ratio"]); px, py = (float(v) for v in meta["pad"])
             ax = axes[i, j]
             ax.set_xticks([]); ax.set_yticks([])
-            ax.set_xlim(0, 640); ax.set_ylim(640, 0)
+            ext = content_view(ax, meta)
             for s in ax.spines.values():
                 s.set_visible(False)
             ax.imshow(plt.imread(STRESS_IMG / f"{stem}.jpg"), cmap="gray",
-                      extent=(px, px + iw * ratio, py + ih * ratio, py))
+                      extent=ext, aspect="auto")
             im = ax.imshow(g, cmap="inferno", norm=None, alpha=0.55,
-                           extent=(0, 640, 640, 0), interpolation="bilinear")
+                           extent=(0, 640, 640, 0), aspect="auto",
+                           interpolation="bilinear")
             vmax = max(vmax, float(g.max()))
-            ax.set_title(f"({'abcdef'[i * 3 + j]}) {stem} "
+            ax.set_title(f"({'abcdef'[i * 3 + j]}) "
                          f"(sea state {j + 1})", fontsize=8.5)
             if j == 0:
                 ax.set_ylabel(f"scene {i + 1}", fontsize=8)
-    # 统一色标（全局 vmax + 幂律归一）
+    # 统一色标（全局 vmax + 幂律归一），色条独占图外侧，不覆盖任何面板
     for ax in axes.ravel():
         ax.images[-1].set_norm(PowerNorm(0.3, vmin=0.0, vmax=vmax))
-    cb = fig.colorbar(im, ax=axes, shrink=0.85, pad=0.012)
+    fig.subplots_adjust(left=0.035, right=0.90, bottom=0.04, top=0.92,
+                        wspace=0.05, hspace=0.16)
+    cax = fig.add_axes([0.925, 0.20, 0.012, 0.60])
+    cb = fig.colorbar(im, cax=cax)
     cb.set_label(r"score $s(u)$, head 1 (power norm, $\gamma$=0.3)", fontsize=8)
     save(fig, "sample_heat_mosaic")
 
@@ -944,7 +967,7 @@ def sample_inshore_mosaic():
     print("inshore:", [(s, counts[s], round(lf[s], 3)) for s in inshore])
     print("offshore:", [(s, counts[s], round(lf[s], 3)) for s in offshore])
 
-    fig, axes = plt.subplots(2, 3, figsize=(9.2, 6.5))
+    fig, axes = plt.subplots(2, 3, figsize=(9.6, 5.5))
     for row, (grp, stems) in enumerate((("inshore", inshore),
                                          ("offshore", offshore))):
         for col, stem in enumerate(stems):
@@ -953,10 +976,12 @@ def sample_inshore_mosaic():
     axes[0, 0].scatter([], [], s=9, c=C_ACC, label="alarm on ship")
     axes[0, 0].scatter([], [], s=12, marker="x", c=C_RED, label="false alarm")
     axes[0, 0].plot([], [], c=C_ACC, lw=0.7, label="GT box")
-    axes[0, 0].legend(loc="lower right", framealpha=0.85, fontsize=7.5)
+    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="lower center",
+               ncol=3, frameon=False, fontsize=8, bbox_to_anchor=(0.5, 0.005))
     fig.suptitle(r"INT8 OM, per-scene $\lambda$ at $\alpha=10^{-3}$: "
-                 "inshore (top) vs. offshore (bottom) SSDD scenes", fontsize=9)
-    fig.tight_layout()
+                 "inshore (top) vs. offshore (bottom) SSDD scenes",
+                 fontsize=9, y=0.995)
+    fig.tight_layout(rect=[0, 0.065, 1, 0.94])
     save(fig, "sample_inshore_mosaic")
 
 
@@ -971,7 +996,8 @@ def _sweep_pfa_vs_alpha(alphas):
         boxes = np.asarray(meta.get("boxes", []), dtype=float).reshape(-1, 4)
         lb = boxes_to_letterbox(boxes, meta) if len(boxes) else None
         mc, mm, _ = build_omega(centers, lb, guard_px=GUARD_PX,
-                                block_px=BLOCK_PX, keep=KEEP)
+                                block_px=BLOCK_PX, keep=KEEP,
+                                valid_mask=content_mask(centers, meta))
         s = _logit_prob(d["prob"])
         mu, sig = _mu_sigma_blocks(s, centers, BLOCK_PX)
         z = (s - mu) / sig
@@ -1076,7 +1102,8 @@ def sample_inshore_pfa():
         vals = [h / nm for h in hits]
         ax.bar(x + (k - 0.5) * w, vals, w, color=c, label=grp)
         for xi, v in zip(x + (k - 0.5) * w, vals):
-            ax.annotate(f"{v:.1e}", (xi, v * 1.15), ha="center", fontsize=6.5)
+            ax.annotate(f"{v:.1e}", (xi, v * 1.10), ha="center", va="bottom",
+                        fontsize=6.5, rotation=90)
     ax.axhline(ALPHA, c="k", lw=0.8, ls=":")
     ax.annotate(r"$\alpha$", (2.42, ALPHA * 1.2), fontsize=7.5)
     ax.set_yscale("log")
@@ -1116,7 +1143,7 @@ def sample_inshore_det2():
     print("inshore det2:", [(s, counts[s], round(lf[s], 3)) for s in inshore])
     print("offshore det2:", [(s, counts[s], round(lf[s], 3)) for s in offshore])
 
-    fig, axes = plt.subplots(2, 4, figsize=(12.2, 6.6))
+    fig, axes = plt.subplots(2, 4, figsize=(12.2, 5.8))
     for row, (grp, stems) in enumerate((("inshore", inshore),
                                         ("offshore", offshore))):
         for col, stem in enumerate(stems):
@@ -1125,11 +1152,12 @@ def sample_inshore_det2():
     axes[0, 0].scatter([], [], s=9, c=C_ACC, label="alarm on ship")
     axes[0, 0].scatter([], [], s=12, marker="x", c=C_RED, label="false alarm")
     axes[0, 0].plot([], [], c=C_ACC, lw=0.7, label="GT box")
-    axes[0, 0].legend(loc="lower right", framealpha=0.85, fontsize=7.5)
+    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="lower center",
+               ncol=3, frameon=False, fontsize=8, bbox_to_anchor=(0.5, 0.005))
     fig.suptitle(r"INT8 OM, per-scene $\lambda$ at $\alpha=10^{-3}$: "
                  "inshore (top) vs. offshore (bottom), extended scenes",
-                 fontsize=9)
-    fig.tight_layout()
+                 fontsize=9, y=0.995)
+    fig.tight_layout(rect=[0, 0.07, 1, 0.94])
     save(fig, "sample_inshore_det2")
 
 
@@ -1140,34 +1168,35 @@ def sample_inshore_heat():
     print("inshore heat:", [(s, counts[s], round(lf[s], 3)) for s in stems["inshore"]])
     print("offshore heat:", [(s, counts[s], round(lf[s], 3)) for s in stems["offshore"]])
 
-    fig, axes = plt.subplots(2, 4, figsize=(12.2, 6.2))
+    fig, axes = plt.subplots(2, 4, figsize=(12.2, 5.5))
     im = None
     vmax = 0.0
     for row, grp in enumerate(("inshore", "offshore")):
         for col, stem in enumerate(stems[grp]):
             d, meta = load_dump(DUMPS / f"{stem}.npz")
             g = grid_of(d["prob"].astype(np.float64), d["head_sizes"], 1)
-            iw, ih = int(meta["iw"]), int(meta["ih"])
-            ratio = float(meta["ratio"])
-            px, py = (float(v) for v in meta["pad"])
             ax = axes[row, col]
             ax.set_xticks([]); ax.set_yticks([])
-            ax.set_xlim(0, 640); ax.set_ylim(640, 0)
+            ext = content_view(ax, meta)
             for s in ax.spines.values():
                 s.set_visible(False)
             ax.imshow(plt.imread(SSDD_IMG / f"{stem}.jpg"), cmap="gray",
-                      extent=(px, px + iw * ratio, py, py + ih * ratio))
+                      extent=ext, aspect="auto")
             im = ax.imshow(g, cmap="inferno", alpha=0.55,
-                           extent=(0, 640, 640, 0), interpolation="bilinear")
+                           extent=(0, 640, 640, 0), aspect="auto",
+                           interpolation="bilinear")
             vmax = max(vmax, float(g.max()))
-            ax.set_title(f"({'abcdefgh'[row * 4 + col]}) {stem} "
-                         f"(land {lf[stem]:.2f}, {counts[stem]} GT)",
+            ax.set_title(f"({'abcdefgh'[row * 4 + col]}) "
+                         f"(land {lf[stem]:.3f}, {counts[stem]} GT)",
                          fontsize=8)
             if col == 0:
                 ax.set_ylabel(grp, fontsize=8)
     for ax in axes.ravel():
         ax.images[-1].set_norm(PowerNorm(0.3, vmin=0.0, vmax=vmax))
-    cb = fig.colorbar(im, ax=axes, shrink=0.85, pad=0.012)
+    fig.subplots_adjust(left=0.045, right=0.92, bottom=0.04, top=0.92,
+                        wspace=0.05, hspace=0.16)
+    cax = fig.add_axes([0.94, 0.20, 0.010, 0.60])
+    cb = fig.colorbar(im, cax=cax)
     cb.set_label(r"score $s(u)$, head 1 (power norm, $\gamma$=0.3)",
                  fontsize=8)
     save(fig, "sample_inshore_heat")
@@ -1226,9 +1255,11 @@ def sample_inshore_box():
         for grp, c in (("inshore", C_INT8), ("offshore", C_ACC)):
             v = np.clip(df.loc[df["grp"] == grp, col].values, 1e-6, None)
             data.append(v)
-            labels.append(f"{grp}\n(n={len(v)})")
+            med, viol = float(np.median(v)), float(np.mean(v > 2 * ALPHA))
+            stats[(col, grp)] = (med, viol)
+            labels.append(f"{grp} (n={len(v)})\nmed {med:.1e}\n"
+                          f"{viol * 100:.0f}% > 2α")
             colors.append(c)
-            stats[(col, grp)] = (float(np.median(v)), float(np.mean(v > 2 * ALPHA)))
         bp = ax.boxplot(data, tick_labels=labels, showfliers=False,
                         widths=0.55, patch_artist=True, medianprops=dict(color="k"))
         for patch, c in zip(bp["boxes"], colors):
@@ -1241,13 +1272,12 @@ def sample_inshore_box():
         ax.axhline(2 * ALPHA, c=C_RED, lw=0.7, ls="--")
         ax.set_yscale("log")
         ax.set_title(title, fontsize=8.5)
-        for i, grp in enumerate(("inshore", "offshore")):
-            med, viol = stats[(col, grp)]
-            ax.annotate(f"med {med:.1e}\n{viol * 100:.0f}%>2α",
-                        (i + 1.32, med), fontsize=6, va="center")
+        ax.tick_params(axis="x", labelsize=7)
+        ax.annotate(r"$2\alpha$", (0.56, 2 * ALPHA * 1.08), fontsize=6.5,
+                    color=C_RED)
+        ax.annotate(r"$\alpha$", (0.56, ALPHA * 0.78), fontsize=6.5, va="top")
     axes[0].set_ylabel(r"per-scene $P_{fa}$")
-    axes[2].annotate(r"$2\alpha$", (2.28, 2 * ALPHA * 1.1), fontsize=6.5,
-                     color=C_RED)
+    axes[0].set_ylim(4e-7, None)
     fig.suptitle("Inshore vs. offshore: per-scene $P_{fa}$ distribution "
                  "(E5 setting 1, box=IQR, jittered scenes)", fontsize=9)
     fig.tight_layout(rect=(0, 0, 1, 0.91))
@@ -1309,7 +1339,7 @@ def sample_ablation_bar():
     ax.axhline(ALPHA, c="k", lw=0.8, ls=":")
     ax.set_yscale("log"); ax.set_ylim(0.5e-3, 4e-3)
     ax.set_xticks([0, 1])
-    ax.set_xticklabels(["per-scene\n(err 0.201)", "global\n(err 0.018)"],
+    ax.set_xticklabels(["per-scene", "global"],
                        fontsize=7.5)
     ax.set_ylabel(r"$P_{fa}$")
     ax.set_title("(c) per-scene vs. global $\\lambda$", fontsize=8.5)
@@ -1330,8 +1360,8 @@ def sample_ablation_bar():
     ax.annotate("FP32 ref", (1.28, pf32 * 0.85), fontsize=6.5, color=C_FP16)
     ax.set_yscale("log"); ax.set_ylim(1e-4, 3e-3)
     ax.set_xticks([0, 1])
-    ax.set_xticklabels([f"stratified\n(R={r_strat:.2f})",
-                        f"calm-only\n(R={r_calm:.2f})"], fontsize=7.5)
+    ax.set_xticklabels([f"stratified",
+                        f"calm-only"], fontsize=7.5)
     ax.set_ylabel(r"$P_{fa}$ INT8 (synthetic)")
     ax.set_title("(d) calibration stratification", fontsize=8.5)
 
@@ -1344,59 +1374,81 @@ def sample_ablation_bar():
 def sample_sota_bar():
     """E8 对照/SOTA 对比：P_d、实测 P_fa vs α、时延三面板柱状。"""
     df = pd.read_csv(RES / "e8" / "table6_e8.csv", encoding="utf-8-sig")
-    # 方法行（QCert 完整与 INT8 同数值，只画一次）
-    rows = [("CA-CFAR\n(pixel)", "CA-CFAR（像素域）", C_GRAY),
-            ("YOLO11n +\nglobal thr.", "YOLO11n + 全局阈值", C_FP16),
-            ("QCert\n(FP16)", "YOLO11n + QCert(FP16)", C_INT8),
-            ("QCert\n(INT8, ours)", "YOLO11n + QCert(INT8)", C_ACC)]
+    tuned = json.load(open(RES / "e8" / "e8_cfar_tuned.json",
+                           encoding="utf-8"))["best_in_band"]
+    t3, t4 = tuned["0.001"]["pd"], tuned["0.0001"]["pd"]
+    # (a) 面板：CA-CFAR 默认配置 + 全网格调优各一根柱
+    rows = [("CA-CFAR\n(default)", "CA-CFAR（像素域）", C_GRAY, None),
+            ("CA-CFAR\n(tuned)", None, C_GRAY, (t3, t4)),
+            ("YOLO11n +\nglobal thr.", "YOLO11n + 全局阈值", C_FP16, None),
+            ("QCert\n(FP16)", "YOLO11n + QCert(FP16)", C_INT8, None),
+            ("QCert\n(INT8, ours)", "YOLO11n + QCert(INT8)", C_ACC, None)]
     labels = [r[0] for r in rows]
-    pd1 = [float(df.loc[df["method"] == r[1], "pd_at_1e-3"].iloc[0]) for r in rows]
-    pd2 = [float(df.loc[df["method"] == r[1], "pd_at_1e-4"].iloc[0]) for r in rows]
-    pfa = [float(df.loc[df["method"] == r[1], "pfa"].iloc[0]) for r in rows]
-    lat = [df.loc[df["method"] == r[1], "latency_ms"].iloc[0] for r in rows]
-    colors = [r[2] for r in rows]
 
-    fig, axes = plt.subplots(1, 3, figsize=(12.6, 3.6))
-    x = np.arange(4)
+    def col(name, key):
+        return [float(df.loc[df["method"] == r[1], key].iloc[0]) if r[1]
+                else r[3][0 if key == "pd_at_1e-3" else 1] for r in rows]
+
+    pd1, pd2 = col("pd", "pd_at_1e-3"), col("pd", "pd_at_1e-4")
+    colors = [r[2] for r in rows]
+    hatch = [None, "////", None, None, None]
+    # (b)(c) 面板只含学习式检测器各行（QCert 完整与 INT8 同数值，只画一次）
+    rows2 = [r for r in rows if r[1]]
+    labels2 = [r[0] for r in rows2]
+    colors2 = [r[2] for r in rows2]
+    pfa = [float(df.loc[df["method"] == r[1], "pfa"].iloc[0]) for r in rows2]
+    lat = [df.loc[df["method"] == r[1], "latency_ms"].iloc[0] for r in rows2]
+
+    fig, axes = plt.subplots(1, 3, figsize=(13.2, 3.6))
+    x = np.arange(len(rows))
     w = 0.38
 
     ax = axes[0]
     ax.bar(x - w / 2, pd1, w, color=colors, label=r"$P_d$@$\alpha=10^{-3}$")
-    ax.bar(x + w / 2, pd2, w, color=colors, alpha=0.45,
-           label=r"$P_d$@$\alpha=10^{-4}$")
+    b2 = ax.bar(x + w / 2, pd2, w, color=colors, alpha=0.45,
+                label=r"$P_d$@$\alpha=10^{-4}$")
     for xi, v in zip(x - w / 2, pd1):
         ax.annotate(f"{v:.3f}", (xi, v + 0.015), ha="center", fontsize=7.5)
-    ax.set_xticks(x); ax.set_xticklabels(labels, fontsize=8)
+    for xi, v in zip(x + w / 2, pd2):
+        if not np.isnan(v):
+            ax.annotate(f"{v:.3f}", (xi, v + 0.015), ha="center", fontsize=7.5)
+    # 调优柱加斜纹，与默认配置柱区分
+    for bars in (ax.containers[0], ax.containers[1]):
+        bars[1].set_hatch("////"); bars[1].set_edgecolor("white")
+    ax.set_xticks(x); ax.set_xticklabels(labels, fontsize=7.5)
     ax.set_ylabel("$P_d$"); ax.set_ylim(0, 1.15)
     ax.set_title("(a) detection probability", fontsize=9)
-    ax.legend(frameon=False, fontsize=7.5)
+    ax.legend(frameon=False, fontsize=7.5, loc="upper left")
 
+    x2 = np.arange(len(rows2))
     ax = axes[1]
-    ax.bar(x, pfa, 0.55, color=colors)
-    for xi, v in zip(x, pfa):
+    ax.bar(x2, pfa, 0.55, color=colors2)
+    for xi, v in zip(x2, pfa):
         ax.annotate(f"{v:.1e}", (xi, v * 1.15), ha="center", fontsize=7.5)
     ax.axhline(ALPHA, c="k", lw=0.9, ls=":")
     ax.axhspan(ALPHA, 2 * ALPHA, color=C_RED, alpha=0.08)
-    ax.annotate(r"$\alpha$", (3.42, ALPHA * 1.1), fontsize=8)
-    ax.annotate(r"contract band $[\alpha,2\alpha]$", (-0.05, 3.6e-3),
-                fontsize=7, color=C_RED)
+    ax.annotate(r"$\alpha$", (2.5, ALPHA * 1.05), ha="center", fontsize=8)
+    ax.annotate(r"contract band $[\alpha,2\alpha]$", (0.25, 1.55e-3),
+                ha="left", va="center", fontsize=7, color=C_RED)
     ax.set_yscale("log"); ax.set_ylim(1e-4, 6e-3)
-    ax.set_xticks(x); ax.set_xticklabels(labels, fontsize=8)
+    ax.set_xticks(x2); ax.set_xticklabels(labels2, fontsize=7.5)
     ax.set_ylabel(r"measured $P_{fa}$ (nominal $10^{-3}$)")
     ax.set_title("(b) false-alarm contract", fontsize=9)
 
     ax = axes[2]
     lat_v = [float(v) for v in lat]
-    ax.bar(x, lat_v, 0.55, color=colors)
-    for xi, v in zip(x, lat_v):
+    ax.bar(x2, lat_v, 0.55, color=colors2)
+    for xi, v in zip(x2, lat_v):
         if not np.isnan(v):
             ax.annotate(f"{v:.1f}", (xi, v + 0.8), ha="center", fontsize=8)
-    ax.annotate("1.31× speed-up", xy=(3, 34.68 + 2.6), xytext=(0.9, 51.5),
+    # 提速标注：文字置于两柱之间上方，箭头只落在 INT8 柱顶标签之上，不穿过 FP16 柱标签
+    ax.annotate("1.31×", xy=(3.0, 39.8), xytext=(2.5, 54.5), ha="center",
                 fontsize=8, color=C_RED,
-                arrowprops=dict(arrowstyle="->", color=C_RED, lw=1))
-    ax.set_xticks(x); ax.set_xticklabels(labels, fontsize=8)
+                arrowprops=dict(arrowstyle="->", color=C_RED, lw=1,
+                                shrinkA=2, shrinkB=0))
+    ax.set_xticks(x2); ax.set_xticklabels(labels2, fontsize=7.5)
     ax.set_ylabel("latency per frame (ms)")
-    ax.set_ylim(0, 58)
+    ax.set_ylim(0, 60)
     ax.set_title("(c) on-board latency", fontsize=9)
 
     fig.suptitle("Method comparison on SSDD test (232 imgs, 546 ships, "
@@ -1429,3 +1481,5 @@ if __name__ == "__main__":
     }
     for name in (args or todo):
         todo[name]()
+
+

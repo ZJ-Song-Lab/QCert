@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from qcert.pfa_eval import (boxes_to_letterbox, build_omega, calibrate_lambda,
-                            cell_centers, measure_pfa)
+                            cell_centers, content_mask, measure_pfa)
 
 CODE = Path(__file__).resolve().parents[1]      # .../code
 ROOT = CODE.parent                              # .../dinghuibianyuan
@@ -142,14 +142,19 @@ def omega_for(field, boxes=None, guard_px: float = 8.0, block_px: float = 64.0,
     """一个分数场的 (Omega_cal, Omega_meas, info) 与网格中心。
 
     位置单位是**检测器网格中心**（letterbox 坐标系），两条链路的 Omega 天然对齐。
+    Omega 只取 letterbox **内容区**内的网格（padding 不是 SAR 杂波）。
     """
     if field.head_sizes is None:
         raise ValueError(f"{field.stem}: 缺 head_sizes")
     imgsz = int(field.meta.get("imgsz", 640))
     centers = cell_centers(field.head_sizes, imgsz)
     lb = boxes_to_letterbox(boxes, field.meta) if boxes is not None and len(boxes) else None
+    vm = content_mask(centers, field.meta)
+    if vm is None:
+        print(f"[omega] WARN {field.stem}: meta 缺 iw/ih，无法排除 letterbox padding")
     mask_cal, mask_meas, info = build_omega(
-        centers, lb, guard_px=guard_px, block_px=block_px, keep=keep, seed=seed)
+        centers, lb, guard_px=guard_px, block_px=block_px, keep=keep, seed=seed,
+        valid_mask=vm)
     return (mask_cal, mask_meas, info), centers
 
 

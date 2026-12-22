@@ -1,0 +1,561 @@
+\section{Experiments}
+\label{sec:experiments}
+
+This section reports the complete E0--E9 programme. Every number is cross-checked against the released artifacts under \texttt{code/results/}; negative results and failed acceptance tests are retained rather than converted into supporting evidence.
+
+\subsection{Experimental setup}
+\label{sec:setup}
+
+\paragraph{Platform and software}
+All on-board measurements use one Atlas 200I DK A2 (Ascend 310B, CANN 7.0.RC1), with 8~GB LPDDR4X and 64-bit Ubuntu 22.04. Inference uses AscendPyACL with batch size one, 50 warm-up iterations, and 500 measured iterations unless stated otherwise. ONNX-Runtime INT8 and FP32 on x86 provide cross-implementation references; they are not presented as additional boards.
+
+\paragraph{Model and quantization}
+The detector is YOLO11n \citep{yolo11} trained for the single ship class on SSDD \citep{ssdd}, with input size $640\times640$. The three output heads $\mathrm{cv3}.\{0,1,2\}$ contain 6400, 1600, and 400 cells. INT8 post-training quantization uses ONNX$\to$AMCT (default calibration, 64 images, batch 8, symmetric quantization)$\to$ATC (\texttt{--soc\_version=Ascend310B3}). The FP16 reference is \texttt{model.om} and the INT8 deployment is \texttt{model\_int8.om}; E5 additionally uses INT8-calmA and INT8-roughB. The scalar head step is the cell-count-weighted geometric mean in Eq.~\eqref{eq:head-agg}.
+
+\paragraph{Data separation}
+The official SSDD split contains 928 training and 232 test images. All reported board measurements use the 232 test images at $640\times640$. The quantization calibration set $C_{\mathrm{quant}}$, clutter calibration pool $\OmC$, and measurement set $\Omega$ are constructed separately. Ground-truth boxes are expanded by an 8-px guard, clutter is sampled in $64$-px blocks with keep ratio $0.5$, and the resulting measurement pool contains $n_{\mathrm{meas}}=949{,}703$ cells. E5 uses disjoint 256-image calmA and roughB calibration sets.
+
+\paragraph{Operating points and metrics}
+The main nominal false-alarm rate is $\alpha=10^{-3}$, with $\alpha=10^{-4}$ additionally evaluated in E8. Detection metrics (mAP, precision, and recall) use the conventional detector operating point, whereas contract metrics use the $1-\alpha$ tail quantile of the clutter-score distribution. A small mAP change therefore does not imply a small $\Pfa$ change. We also distinguish the two contract modes: $\lambda_{\mathrm{glob}}$ is calibrated on the cross-scene pooled clutter distribution, whereas $\lambda(x)$ is calibrated per scene. The former targets pooled calibration accuracy; the latter equalizes conditional false-alarm rates and candidate load. Results from these modes are never combined as though they came from one configuration.
+
+\paragraph{Acceptance criteria}
+Table~\ref{tab:criteria} states the acceptance line before the results. The ratio $R=\Pfa^{\mathrm{INT8}}/\Pfa^{\mathrm{FP32}}$ has two distinct uses: E0 applies an existence gate $R\geq1.5$, while invariance uses $|\log_{10}R|\leq0.176$ and E8 applies the stricter $R\leq1.2$.
+
+\begin{table}[htbp]
+\centering
+\caption{Per-experiment acceptance criteria, defined a priori.}
+\label{tab:criteria}
+\scriptsize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.8cm}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.0cm}@{}}
+\toprule
+Test & Claim & Pass line & Interpretation on failure \\
+\midrule
+E0 & existence & $R\geq1.5$ and $|\Delta\mathrm{mAP}|<1$ point & record NO-GO; do not claim quantization-induced inflation \\
+E1 & analytic bound & $|\Delta\Pfa|\leq L\delta$ at every tested level & revise the propagation bound \\
+E2 & saturation mechanism & saturation increases with stress and exceeds 1\% somewhere & report a negative audit and downweight the mechanism \\
+E3 & reproducibility & same-\texttt{.om} bit-exact rate $=1$ & revise A1 \\
+E4 & scaling and P1 & exponent near 2; best granularity gives $\geq5\times$ lower drift & downgrade the dominance prediction \\
+E5 & zero-data transport & transport drift $\leq1.5\times$ recalibration drift & declare transport unsuccessful \\
+E6 & sustained stability & P99 cross-window spread $<15\%$; fixed-frame $\Pfa$ drift $<0.15$ dex as a sanity check & revise the sustained-deployment claim \\
+E7 & load coupling & rough-sea candidate P90 reduced $\geq2\times$ and decision cost $<3$~ms & revise the load-control claim \\
+E8 & compatibility & $P_d$ gap $\geq-0.015$, $R\leq1.2$, mAP loss $\leq0.5$ point & do not claim detection compatibility \\
+E9 & design ablations & removing a component produces an observable degradation & downweight or remove that design choice \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{E0: Existence test for quantization-induced false-alarm drift}
+\label{sec:e0}
+
+\paragraph{Protocol}
+The same 232 SSDD test images, measurement pool, and $\alpha=10^{-3}$ are used for the FP16 and INT8 \texttt{.om} files. Score fields are dumped on the board, thresholds are calibrated independently for each precision, and $\Pfa$ and mAP50 are evaluated on the same data. The board FP16 model is the reference; the x86 FP32 cross-check appears in E3.
+
+\begin{table}[htbp]
+\centering
+\caption{E0 existence test using real on-board score dumps.}
+\label{tab:e0}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Quantity & FP16 & INT8 & Comparison \\
+\midrule
+$\Pfa$ & $1.6025\times10^{-3}$ & $1.5531\times10^{-3}$ & --- \\
+$R=\Pfa^{\mathrm{INT8}}/\Pfa^{\mathrm{FP16}}$ & --- & --- & $\mathbf{0.9691}$ \\
+95\% CI for $R$ & --- & --- & $[0.9014,1.0334]$ \\
+$D=|\log_{10}(\Pfa/\alpha)|$ & 0.3313 & 0.3454 & --- \\
+mAP50 & 98.27 & 97.98 & $-0.29$ point \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Verdict and interpretation}
+The mAP check passes, but the existence gate does not: $R=0.9691<1.5$ and its confidence interval contains one. Thus E0 is \textbf{NO-GO} for the claim that INT8 itself silently inflates false alarms in this deployment. The tiny mAP change and tail-based evaluation still illustrate why mAP cannot certify a $\Pfa$ contract, but they are not evidence of a quantization failure. The hard failure evidence instead comes from reusing an old threshold after a configuration change without scale conversion (E5 setting 2). E0 therefore localizes the problem to \emph{threshold reuse across configurations}, not quantization per se.
+
+\subsection{E1: Numerical verification of the analytic deviation bound}
+\label{sec:e1}
+
+\paragraph{Protocol}
+We draw $n=10^6$ samples, set $\alpha=10^{-3}$, and sweep $\varepsilon_\sigma\in\{0,0.01,0.02,0.05,0.1,0.2\}$ in linear mode. For each level we measure the logarithmic drift $\Delta\ln\Pfa$, the linear drift $|\Delta\Pfa|$, and the Proposition~\ref{prop:bound} bound $L\delta$.
+
+\begin{table}[htbp]
+\centering
+\caption{E1 analytic-bound verification under a Gaussian null.}
+\label{tab:e1}
+\small
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$\varepsilon_\sigma$ & $\Delta\ln\Pfa$ & $|\Delta\Pfa|$ & $L\delta$ & $|\Delta\Pfa|\leq L\delta$ & $\Delta$AUROC \\
+\midrule
+0 & 0.00474 & $7.6\times10^{-6}$ & $1.394\times10^{-4}$ & Yes & $-4.9\times10^{-6}$ \\
+0.01 & 0.00388 & $8.4\times10^{-6}$ & $2.473\times10^{-4}$ & Yes & $-6.1\times10^{-6}$ \\
+0.02 & 0.01478 & $1.5\times10^{-5}$ & $3.551\times10^{-4}$ & Yes & $-1.3\times10^{-5}$ \\
+0.05 & 0.05224 & $5.5\times10^{-5}$ & $6.785\times10^{-4}$ & Yes & $-6.1\times10^{-5}$ \\
+0.10 & 0.26410 & $3.0\times10^{-4}$ & $1.218\times10^{-3}$ & Yes & $-2.6\times10^{-4}$ \\
+0.20 & 0.86708 & $1.4\times10^{-3}$ & $2.296\times10^{-3}$ & Yes & $-1.2\times10^{-3}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Unit convention}
+The logarithmic drift and the linear-domain bound are different quantities and must not be compared directly. The formal check is $|\Delta\Pfa|\leq L\delta$; the corresponding logarithmic comparison is approximately $\Delta\ln\Pfa\lesssim L\delta/\Pfa$. The 0 and 0.01 rows are at the Monte Carlo noise floor, so their ordering is not a monotonicity counterexample.
+
+\paragraph{Verdict}
+All six Gaussian rows and all six heavy-tailed t3 rows satisfy the bound, giving $12/12$ successful checks. The bound therefore provides a conservative, measurable propagation guarantee rather than an engineering heuristic. The simultaneous sub-0.2-point AUROC changes and visible $\Pfa$ drift again illustrate the detection-metric blind spot.
+
+\subsection{E2: Output-saturation audit}
+\label{sec:e2}
+
+\paragraph{Protocol}
+Three hundred synthetic scenes are stressed at contrast multipliers $\times1$, $\times2$, and $\times3$. We measure layer-wise saturation rates and the FP32/INT8 false-alarm ratio. Here $R$ is only diagnostic: the FP32 reference has zero false alarms, so the ratio is infinite and is not the primary observable.
+
+\begin{table}[htbp]
+\centering
+\caption{E2 layer-wise saturation audit.}
+\label{tab:e2}
+\small
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+Contrast & Score-layer saturation & Neck p3/p4/p5 saturation & $R$ & Monotone increase \\
+\midrule
+$\times1$ & 0 & $0/0/0$ & $\infty$ & --- \\
+$\times2$ & 0 & $4.9\times10^{-8}/0/0$ & $\infty$ & --- \\
+$\times3$ & 0 & $0/0/0$ & $\infty$ & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.82\linewidth]{figs/fig3_saturation_audit.pdf}
+\caption{E2 saturation audit. Score outputs remain on an int32 accumulator grid; the isolated neck saturation event does not increase monotonically with contrast.}
+\label{fig:e2-saturation}
+\end{figure}
+
+\paragraph{Verdict and forensic interpretation}
+The audit is \textbf{WEAK/negative}. The cv3 score layers show zero saturation: their terminal convolution outputs lie on an int32 accumulator lattice, with residuals at most $0.005$ on all 232 images, and no int8 requantization occurs before the sigmoid. Hence the hypothesized score-field truncation at $\pm127$ is absent in this model. Saturation can occur in int8 neck features, but the calibrated ranges are conservative and no stress-dependent trend is observed ($n=3$ is also insufficient for a Spearman trend test). E2 is therefore not used as positive support for a failure mechanism; the related E9 item is downweighted. The deterministic integer-to-score mapping instead supports the integer decision and transport construction.
+
+\subsection{E3: Cross-implementation decisions and bit-exact reproduction}
+\label{sec:e3}
+
+\paragraph{Protocol}
+The same 232 images are evaluated using repeated on-board INT8 \texttt{.om} execution, ONNX-Runtime INT8 on x86, and FP32 ONNX on x86. Decisions are compared position by position. For this symmetric implementation audit, $\Omega$ is the full image grid without ground-truth exclusion; the reported disagreement and ratio quantities are relative comparisons.
+
+\begin{table}[htbp]
+\centering
+\caption{E3 decision consistency across three implementations.}
+\label{tab:e3}
+\small
+\setlength{\tabcolsep}{1.8pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Implementation & Bit-exact rate & Decision disagreement & $R$ & A1 \\
+\midrule
+Repeated INT8 \texttt{.om} on board & $\mathbf{1.0000}$ & $5.809\times10^{-4}$ & 1.00086 & Holds \\
+ORT INT8 on x86 & --- & $5.855\times10^{-4}$ & 1.00259 & --- \\
+FP32 ONNX on x86 & --- & Reference & 1.0 & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.88\linewidth]{figs/fig7_cross_impl.pdf}
+\caption{E3 cross-implementation comparison. Same-device, same-\texttt{.om} execution is bit-exact, whereas small cross-implementation differences remain visible.}
+\label{fig:e3-cross-impl}
+\end{figure}
+
+\paragraph{Verdict}
+A1 holds for the tested deployment unit: repeated execution of the same \texttt{.om} on the same device is bit-exact. The approximately $10^{-3}$ decision disagreements across implementations confirm A2 rather than hiding it. These results support deterministic integer decisions and threshold transport, but they are not multi-board evidence.
+
+\subsection{E4: Null-scale quantization granularity and prediction P1}
+\label{sec:e4}
+
+\paragraph{Protocol}
+With $n=10^6$, we compare \path{linear_tensor}, \path{log_tensor}, \path{channel_linear}, and \path{channel_log} at $\varepsilon_\sigma\in\{0.02,0.05,0.1\}$, together with an FP16 control. Two fits are reported: the informative-point fit removes points whose $|\Delta\ln\Pfa|$ is no greater than the FP16 noise floor $0.004877$, and the all-three-point fit applies a log--log fit to $|\Delta\ln\Pfa|$.
+
+\begin{table}[htbp]
+\centering
+\caption{E4 fitted scaling exponents under both fitting conventions.}
+\label{tab:e4}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Configuration & Informative points & All three points, $|\Delta\ln\Pfa|$ \\
+\midrule
+linear\_tensor & 1.955 & 4.177 ($R^2=0.940$) \\
+log\_tensor & 1.838 & 2.037 \\
+channel\_linear & 2.033 & 2.033 \\
+channel\_log & 1.838 & 2.037 \\
+FP16 control & $\approx0$ & $\approx0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{E4 direct test of the P1 requirement of at least $5\times$ lower drift.}
+\label{tab:e4-p1}
+\small
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+$\varepsilon_\sigma$ & linear\_tensor $\Delta\ln\Pfa$ & Best log\_tensor $\Delta\ln\Pfa$ & Drop factor & P1 \\
+\midrule
+0.02 & $-3.2\times10^{-4}$ & $4.8\times10^{-3}$ & 0.067 & Fail \\
+0.05 & 0.0603 & 0.0355 & 1.70 & Fail \\
+0.10 & 0.2339 & 0.1268 & 1.85 & Fail \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The informative-point fit for \texttt{linear\_tensor} uses two points and avoids the sign flip at the near-zero 0.02 measurement. Including that point in an absolute-value fit produces the unstable exponent 4.177. The log and channel configurations remain close to two under both conventions ($R^2\approx0.998$ for the all-point fits), so the quadratic scaling conclusion is robust even though the precise fitted value is convention-dependent.
+
+\paragraph{Verdict}
+The Gaussian scaling law $\Delta\ln\Pfa\sim\varepsilon_\sigma^p$ holds with $p\approx2$, while the FP16 control has $p\approx0$. Heavy-tailed t3 fits are weaker, with exponents between 1.02 and 1.54. However, \textbf{P1 fails}: the best improvement is only $1.85\times$, below the required $5\times$. We therefore downgrade the ``denominator term dominates'' corollary to an empirical scaling law plus the conservative Proposition~\ref{prop:bound}. In the SSDD instance the null scale is fixed (Section~\ref{sec:null-inst}), so this corollary does not directly apply and output-grid misalignment is the relevant mechanism.
+
+\subsection{E5: Zero-data integer-threshold transport}
+\label{sec:e5}
+
+\paragraph{Protocol}
+We compare three columns at $\alpha=10^{-3}$ and $n_{\mathrm{meas}}=949{,}703$: transported threshold, fresh recalibration as the oracle reference, and direct reuse without scale conversion. Setting 1 changes the calibration set from calmA to roughB on the same device. Setting 2 changes FP16 to INT8. Setting 3, Sentinel-1 to GF-3 transport, was not executed because GF-3 score dumps were unavailable.
+
+The aggregate score step changes from $8.2353\times10^{-4}$ (calmA) to $7.3719\times10^{-4}$ (roughB) in setting 1, only an 11.7\% change with unchanged $\Delta_\sigma=0.0078125$. In setting 2 it changes from $0.0078125$ (FP16) to $7.7622\times10^{-4}$ (INT8), approximately a tenfold lattice change.
+
+\begin{table}[htbp]
+\centering
+\caption{E5 threshold transport, recalibration, and direct threshold reuse.}
+\label{tab:e5}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Setting & Method & $\Pfa$ & Drift (dex) & Acceptance line \\
+\midrule
+1: calmA$\to$roughB & Transport & $\mathbf{1.2920\times10^{-3}}$ & $\mathbf{0.1113}$ & $\leq0.2020$ \\
+ & Recalibration & $1.3636\times10^{-3}$ & 0.1347 & reference \\
+ & No conversion & $3.8180\times10^{-3}$ & 0.5818 & --- \\
+\addlinespace
+2: FP16$\to$INT8 & Transport & $\mathbf{1.1130\times10^{-3}}$ & $\mathbf{0.0465}$ & $\leq0.1409$ \\
+ & Recalibration & $1.2414\times10^{-3}$ & 0.0939 & reference \\
+ & No conversion & $3.5507\times10^{-1}$ & 2.5503 & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/sample_transport.png}
+\caption{E5 setting 1, scene 001091. Transporting the integer threshold produces one false alarm, direct reuse produces 18, and recalibration on roughB produces five. Boxes are ground truth, dots are hits, and red crosses are false alarms.}
+\label{fig:e5-transport}
+\end{figure}
+
+\paragraph{Verdict}
+Both settings pass because $0.1113\leq1.5\times0.1347=0.2020$ and $0.0465\leq1.5\times0.0939=0.1409$. Setting 1 is an implementation-correctness check: the small scale change makes the transport close to an arithmetic identity, and even the no-conversion control degrades by only about threefold. Setting 2 is the core evidence. Without conversion, $\Pfa=0.35507$, a drift of 2.5503 dex or approximately $300\times$; transport returns $\Pfa$ to $1.113\times10^{-3}$ without target-domain calibration data. On-board mAP50 for calmA and roughB is 97.93 and 98.20, respectively. Cross-sensor transport remains an untested limitation rather than an empirical conclusion.
+
+\subsection{E6: Sustained-load stability over 40 minutes}
+\label{sec:e6}
+
+\paragraph{Protocol}
+A fixed preprocessed clutter frame is replayed on the board for eight 200-frame windows spanning 40 minutes. The threshold is computed once outside the windows and then held fixed. Because the input and integer graph are fixed, constant $\Pfa$ follows from A1 and is only a sanity check. The meaningful thermal-steady-state observables are model latency and P99 latency.
+
+\begin{table}[htbp]
+\centering
+\caption{E6 window-level INT8 rerun during the 40-min replay.}
+\label{tab:e6-windows}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Window & $\Pfa$ & P99 (ms) & $T_{\mathrm{model}}$ (ms) & Frames \\
+\midrule
+0--5 min & $1.1905\times10^{-3}$ & 34.390 & 33.578 & 200 \\
+5--10 min & $1.1905\times10^{-3}$ & 34.423 & 33.604 & 200 \\
+10--15 min & $1.1905\times10^{-3}$ & 34.626 & 33.594 & 200 \\
+15--20 min & $1.1905\times10^{-3}$ & 34.403 & 33.613 & 200 \\
+20--25 min & $1.1905\times10^{-3}$ & 34.612 & 33.600 & 200 \\
+25--30 min & $1.1905\times10^{-3}$ & 34.413 & 33.618 & 200 \\
+30--35 min & $1.1905\times10^{-3}$ & 34.459 & 33.623 & 200 \\
+35--40 min & $1.1905\times10^{-3}$ & 34.423 & 33.587 & 200 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{E6 summary for the two separately measured runs.}
+\label{tab:e6}
+\scriptsize
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Quantity & INT8 rerun & Sensor-instrumented FP16 run \\
+\midrule
+$T_{\mathrm{model}}$ & $33.602\pm0.015$ ms & $27.694\pm0.082$ ms \\
+Latency CV & 0.043\% & 0.295\% \\
+P99 range & 34.390--34.626 ms & 28.160--28.664 ms \\
+P99 cross-window spread & 0.69\% & 1.76\% \\
+Mean (maximum) per-window headroom & 2.58\% (3.07\%) & 2.17\% (2.71\%) \\
+Temperature & Not collected & 51.72--53.49~$^{\circ}$C \\
+Power & Not collected & 8.84--8.90 W \\
+Frequency & Unavailable & Unavailable \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Verdict and attribution}
+Both runs pass the stability criteria. Per-window headroom measures pipeline jitter relative to that window's mean; cross-window P99 spread is the thermal-drift evidence. The INT8 run has no temperature or power telemetry, while the separate FP16 run supplies those measurements. The FP16 value 27.694~ms comes from a different measurement configuration and must not be compared with the 45.5~ms E8 benchmark. The results support stable latency over each 40-min run; they do not independently prove the absence of frequency throttling.
+
+\subsection{E7: False alarms, candidate load, and the deployed system}
+\label{sec:e7}
+
+\paragraph{Protocol}
+The deployment matrix crosses precision (FP16 or INT8) with the two threshold modes: pooled global $\lambda_{\mathrm{glob}}$ and QCert per-scene $\lambda(x)$. A transparent \texttt{SeaStateBucketer} uses k-means ($k=3$) on clutter coefficient of variation, Weibull shape, and contrast, producing rough/medium/calm subsets of 35/174/23 frames. Load reduction is reported only on the 35 rough frames. Power in this batch is 9.31~W.
+
+The decision-time column is the median of $10^4$ host timings of the integer reference implementation \texttt{decide\_simple}; it is a \textbf{host-simulated upper bound}, not an on-board kernel measurement. Model latency is independently taken from the E8 \texttt{latency.json} benchmark (200 iterations): FP16 45.5~ms and INT8 34.68~ms.
+
+\begin{table}[htbp]
+\centering
+\caption{E7 deployment matrix. Candidate P90 is evaluated on the rough subset.}
+\label{tab:e7}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Configuration & Cand. P90 & Decision (ms) & $T_{e2e}$ (ms) & P99 (ms) & P99/mean & $\Pfa$ & J/ship \\
+\midrule
+FP16 global & 42.0 & 0.0238 & 45.525 & 45.538 & 1.00028 & $1.000\times10^{-3}$ & 0.332 \\
+FP16 QCert & $\mathbf{9.0}$ & 0.0239 & 45.525 & 45.533 & 1.00018 & $1.071\times10^{-3}$ & 0.333 \\
+INT8 global & 44.4 & 0.0244 & 34.705 & 34.712 & 1.00020 & $0.999\times10^{-3}$ & 0.220 \\
+INT8 QCert & $\mathbf{9.0}$ & 0.0242 & 34.705 & 34.710 & 1.00014 & $1.071\times10^{-3}$ & 0.239 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{E7 per-frame $\Pfa$ violation distribution; all values are multiples of $\alpha$.}
+\label{tab:e7-pfa}
+\scriptsize
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+Configuration & Subset & Median & P90 & Maximum & $>2\alpha$ & $>5\alpha$ & $<\alpha/2$ \\
+\midrule
+FP16 global & all 232 & 0.83 & 1.90 & 7.26 & 9.9\% & 1.7\% & 29.3\% \\
+FP16 global & rough 35 & 0.95 & 5.00 & 7.26 & 17.1\% & 11.4\% & 22.9\% \\
+INT8 global & all 232 & 0.71 & 2.25 & 7.86 & 11.6\% & 1.7\% & 31.0\% \\
+INT8 global & rough 35 & 0.95 & 5.29 & 7.86 & 25.7\% & 11.4\% & 25.7\% \\
+QCert, either precision & all + rough & 1.07 & 1.07 & 1.07 & 0 & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Verdict and mechanism}
+The rough-sea candidate P90 falls from 42.0 to 9.0 for FP16 ($4.67\times$) and from 44.4 to 9.0 for INT8 ($4.93\times$). A global threshold controls the pooled expectation but leaves conditional false alarms sea-state dependent: in rough scenes, 17.1\%/25.7\% exceed $2\alpha$ and 11.4\% exceed $5\alpha$. Per-scene quantiles keep all 232 frames near $1.07\alpha$ with zero $2\alpha$ violations, explaining the candidate-load reduction. This benefit belongs to the per-scene mode, whose calibration variance is larger than that of the global mode in E9. The decision-layer host upper bound is approximately 0.024~ms, P99/mean is approximately 1.0002, and INT8 gives a $1.31\times$ model-latency speedup over FP16. INT8-QCert consumes 0.239~J per detected ship. Generalization beyond the measured sea-state buckets is not claimed.
+
+\subsection{E8: Detection compatibility and classical-CFAR comparison}
+\label{sec:e8}
+
+\paragraph{Protocol}
+Detection is evaluated over 546 boxes in the 232 test images. Every row is independently recalibrated under its own score distribution and uses the global pooled mode. Thus the equal QCert FP16 and INT8 $\Pfa$ values do not result from reusing one threshold across configurations; threshold transport is evaluated separately in E5.
+
+\begin{table}[htbp]
+\centering
+\caption{E8 end-to-end compatibility using on-board score dumps.}
+\label{tab:e8}
+\scriptsize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Method & $P_d@10^{-3}$ & $P_d@10^{-4}$ & mAP50 & Measured $\Pfa$ & $R$ & Latency (ms) \\
+\midrule
+CA-CFAR (pixel domain) & 0.1392 & 0.0751 & --- & $2.950\times10^{-4}$ & --- & --- \\
+YOLO11n + global threshold & 0.9945 & 0.9872 & 98.27 & $1.037\times10^{-3}$ & --- & 45.5 \\
+YOLO11n + QCert (FP16) & 0.9908 & --- & 98.27 & $1.741\times10^{-3}$ & 1.0 & 45.5 \\
+YOLO11n + QCert (INT8) & 0.9908 & 0.9853 & 97.98 & $1.741\times10^{-3}$ & 1.0 & 34.68 \\
+QCert (complete) & 0.9908 & 0.9853 & 97.98 & $1.741\times10^{-3}$ & 1.0 & 34.68 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+CA-CFAR is an untuned strawman (guard 2, training 8), not a state-of-the-art competitor. Its grid does not exactly hit the nominal $\alpha$; the measured $2.95\times10^{-4}$ suppresses detection and makes the comparison useful only as an order-of-magnitude reference.
+
+\paragraph{Finite-sample reachability}
+Per-scene effective sample sizes have minimum 45 and median 50, while median $n_{\mathrm{meas}}$ is 4116. No individual scene reaches $n_{\mathrm{eff}}\geq10^3$, and the median per-scene $\Pfa$ quantization step is $2.43\times10^{-4}$. Consequently, the $\Pfa$ and $P_d$ values at $10^{-3}$ and $10^{-4}$ are cross-scene pooled estimates; a per-frame guarantee at these small $\alpha$ values is not experimentally identifiable from the available calibration pools.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/fig33_sota_compare.png}
+\caption{E8 comparison with published SSDD detectors and related audit dimensions. QCert is not claimed to maximize mAP; its INT8 deployment remains within 0.29 mAP50 points of its FP16 reference while adding explicit false-alarm and board-level contract measurements.}
+\label{fig:e8-sota}
+\end{figure}
+
+\paragraph{Verdict}
+The $P_d$ gap to the strongest reproduced baseline is $-0.0037$, within the $-0.015$ limit; $R=1.0$ and mAP50 decreases by only 0.29 point. QCert attains $P_d=0.9908$ at $10^{-3}$ and $0.9853$ at $10^{-4}$, compared with 0.1392 and 0.0751 for the strawman CA-CFAR. Published detector mAP values are included only to locate accuracy compatibility, not to claim SOTA detection accuracy or a universally fair runtime comparison.
+
+\subsection{E9: Ablations and failure analysis}
+\label{sec:e9}
+
+\paragraph{Block sampling and calibration-set size}
+Table~\ref{tab:e9a} shows that reducing the block keep ratio simultaneously shrinks the calibration pool and effective measurement count. At keep $=0.0625$, $\ncal\approx5\times10^2$, so the finite-rank lower bound $1/(\ncal+1)\approx2\times10^{-3}$ already exceeds the nominal $\alpha=10^{-3}$. The increased $\Pfa$ is therefore consistent with finite-sample rank fluctuations and an elevated attainable-rate floor.
+
+\begin{table}[htbp]
+\centering
+\caption{E9 block-sampling keep-ratio ablation on all 232 images (10 repetitions).}
+\label{tab:e9a}
+\small
+\begin{tabular}{@{}cccc@{}}
+\toprule
+Keep ratio & $\Pfa$ & Error $|\log_{10}(\Pfa/\alpha)|$ & $n_{\mathrm{eff}}$ \\
+\midrule
+1.0 & $1.590\times10^{-3}$ & 0.201 & 49.8 \\
+0.25 & $1.769\times10^{-3}$ & 0.248 & 24.9 \\
+0.125 & $2.372\times10^{-3}$ & 0.375 & 12.0 \\
+0.0625 & $4.717\times10^{-3}$ & 0.674 & 6.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.82\linewidth]{figs/sample_ablation_keep.png}
+\caption{E9 block-sampling ablation. Lower keep ratios increase contract error as the effective number of measurement blocks falls.}
+\label{fig:e9-keep}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{E9 calibration-set size ablation (10 repetitions).}
+\label{tab:e9b}
+\small
+\begin{tabular}{@{}ccc@{}}
+\toprule
+Calibration scenes & Mean relative error & Standard deviation \\
+\midrule
+16 & 0.0886 & 0.0810 \\
+64 & 0.0802 & 0.0573 \\
+$\mathbf{128}$ & $\mathbf{0.0757}$ & 0.0618 \\
+200 & 0.1510 & 0.1291 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+We use 128 calibration scenes because this is the lowest-error plateau. The increase at 200 scenes is attributed in the experimental record to block-sampling boundary effects as the calibration subset approaches the full set.
+
+\paragraph{Global versus per-scene calibration}
+Table~\ref{tab:e9c} separates the two operating points. The global error is an optimistic in-sample lower bound because calibration and measurement share the clutter pool; it is not a generalization estimate. The per-scene mode has larger pooled calibration error but supplies the conditional-rate equalization responsible for E7's load reduction.
+
+\begin{table}[htbp]
+\centering
+\caption{E9 global versus per-scene calibration. Here $P_d$ is a cell-level aggregate and is not comparable with the box-level E8 value.}
+\label{tab:e9c}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Mode & $\Pfa$ & Cell-level $P_d$ & Calibration error (dex) \\
+\midrule
+Per-scene & $1.590\times10^{-3}$ & 0.1863 & 0.2014 \\
+Global & $\mathbf{1.043\times10^{-3}}$ & 0.1828 & $\mathbf{0.0185}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Synthetic mechanism ablations}
+The division-free rule gives 0.0140-dex drift and a decision-disagreement rate of $1.69\times10^{-3}$. Zero-model quantization gives 0.0124-dex drift. A histogram with $B=4096$ gives an $\alpha$ error of 0.084 dex and threshold error $|\Delta z|=0.0059$. Round-to-nearest and floor rounding yield scaling exponents 2.055 and 1.268, respectively, supporting round-to-nearest for the quadratic scaling construction.
+
+\begin{table}[htbp]
+\centering
+\caption{E9 score-normalization $h_0$ ablation (synthetic, SSDD 232).}
+\label{tab:e9e}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Statistic & $R$ (INT8/FP32) & INT8 $P_d@10^{-3}$ \\
+\midrule
+$z=(s-\mu)/\sigma$, with $h_0$ & 1.033 & 0.582 \\
+Raw score $s$, without $h_0$ & 0.917 & 0.178 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{E9 calibration stratification ablation (synthetic stress set).}
+\label{tab:e9f}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Calibration composition & Saturation & FP32 $\Pfa$ & INT8 $\Pfa$ & $R$ \\
+\midrule
+Stratified over three sea states & 0.5\% & $1.00\times10^{-3}$ & $8.8\times10^{-4}$ & 0.881 \\
+Calm scenes only & 9.0\% & $1.00\times10^{-3}$ & $2.7\times10^{-4}$ & 0.267 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/fig32_ablation_summary.png}
+\caption{E9 summary of the main design ablations: score normalization, stratified calibration, and the distinct global/per-scene calibration operating points.}
+\label{fig:e9-ablation}
+\end{figure}
+
+Removing $h_0$ moves $R$ from 1.033 to 0.917 and reduces $P_d$ from 0.582 to 0.178, showing that comparable normalized statistics are necessary for the transport premise. Calm-only calibration raises stress-set saturation from 0.5\% to 9.0\% and drives INT8 $\Pfa$ down to approximately $0.27\alpha$, an over-conservative operating point that sacrifices detection. Because E2 is negative, this stratification result is treated as design guidance rather than independent evidence of a general saturation law.
+
+\subsection{Scene-type cross-check: nearshore versus offshore}
+\label{sec:scene-type}
+
+SSDD does not provide official nearshore/offshore labels for this split. We therefore compute a reproducible coast-anisotropy score, rank the scenes, and manually verify thumbnail mosaics. The top 40 scenes all contain clear coastlines or land and are labeled nearshore; the remaining 192 are offshore. Nearshore scenes fall into rough/medium/calm buckets as 4/36/0, compared with 31/138/23 offshore, making scene type a partially independent stress dimension.
+
+\begin{table}[htbp]
+\centering
+\caption{Scene-type cross-check under the INT8 global and QCert per-scene operating points.}
+\label{tab:scene-type}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Quantity & Nearshore (40) & Offshore (192) \\
+\midrule
+INT8-global frames $>2\alpha$ & 20.0\% (8/40) & 9.9\% (19/192) \\
+INT8-global frames $>5\alpha$ & 2.5\% & 1.6\% \\
+Candidate-load P90 & 20.5 & 15.9 \\
+QCert per-frame $\Pfa$ & $1.07\alpha$ & $1.07\alpha$ \\
+QCert frames $>2\alpha$ & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/fig30_pfa_scene_type.png}
+\caption{Scene-type cross-check. The INT8 global operating point has heavier nearshore false-alarm and candidate-load tails, whereas QCert per-scene calibration keeps both subsets near $1.07\alpha$.}
+\label{fig:scene-type}
+\end{figure}
+
+The global threshold has approximately twice the $2\alpha$ violation rate near shore, and its candidate-load tail is heavier. QCert per-scene calibration removes these violations in both subsets. Since the nearshore subset contains only 40 scenes and just one $5\alpha$ violation, we emphasize the $2\alpha$ result and do not treat the proxy labels as official dataset annotations.
+
+\subsection{Overall experimental verdict and contribution mapping}
+\label{sec:experiment-summary}
+
+\begin{table}[htbp]
+\centering
+\caption{E0--E9 verdicts and the claims they support.}
+\label{tab:experiment-summary}
+\scriptsize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{1.7cm}>{\raggedright\arraybackslash}p{1.8cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Test & Evidence & Verdict & Supported interpretation \\
+\midrule
+E0 existence & board & $R$ gate NO-GO; mAP pass & localizes the risk to threshold reuse, not INT8 itself \\
+E1 bound & synthetic & PASS, $12/12$ bounds hold & analytic propagation bound is conservative \\
+E2 saturation & synthetic & WEAK/negative & score int32 grid does not truncate; mechanism downweighted \\
+E3 consistency & board + x86 & A1 holds; bit-exact rate 1.0 & deterministic integer decision foundation \\
+E4 propagation & synthetic & scaling law passes; P1 fails & quadratic scaling, but no $5\times$ granularity gain \\
+E5 transport & board & PASS in settings 1 and 2 & zero-data transport; up to $300\times$ failure without conversion \\
+E6 sustained load & board, 40 min & PASS; P99 spread 0.69\%/1.76\% & stable latency; fixed-frame $\Pfa$ is only a sanity check \\
+E7 load coupling & board & PASS; $4.67\times/4.93\times$ & per-scene candidate-load suppression on 35 rough frames \\
+E8 compatibility & board & PASS; $P_d$ gap $-0.0037$ & detection compatibility and 0.29-point mAP loss \\
+E9 ablations & real + synthetic & design choices have measurable effects & separate accuracy and load-control operating points \\
+Scene types & board & QCert zero $2\alpha$ violations & nearshore/offshore robustness cross-check \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The evidence supports three conclusions without overstating the negative results. First, C1 zero-data transport is the strongest contribution: E5 passes on the real board and direct reuse fails by approximately $300\times$ under the large FP16-to-INT8 lattice change. Second, C2 integer decisions are reproducible on the tested deployment unit, and division elimination has a measurable ablation effect; the 0.024-ms decision value remains a host-simulated upper bound. Third, C3 is supported by sustained board latency and per-scene candidate-load measurements, not by treating fixed-input $\Pfa$ constancy as independent thermal evidence. E8 establishes compatibility rather than detector superiority. E9's global error 0.0185 dex and E7's per-scene load reduction belong to different operating points and must remain separate.

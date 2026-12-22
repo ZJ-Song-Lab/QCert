@@ -36,15 +36,16 @@ def _board_frame_fn(om, image, alpha, imgsz=640):
 
     deploy = Path(__file__).resolve().parents[2] / "asc-sar" / "deploy"
     sys.path.insert(0, str(deploy))
-    from acl_infer import AclModel, preprocess          # noqa: WPS433
-    from qcert.pfa_eval import build_omega, cell_centers, calibrate_lambda, measure_pfa
+    from acl_infer import AclModel, preprocess           # noqa: WPS433
+    from postprocess import decode_dense, load_image_rgb
+    from qcert.pfa_eval import (build_omega, calibrate_lambda, cell_centers,
+                                content_mask, measure_pfa)
 
     model = AclModel(om)
     x, ratio, pad = preprocess(image, imgsz=imgsz)
-    meta = {"ratio": ratio, "pad": pad, "imgsz": imgsz}
+    ih0, iw0 = load_image_rgb(image).shape[:2]      # 原图尺寸：界定 letterbox 内容区
+    meta = {"ratio": ratio, "pad": pad, "imgsz": imgsz, "iw": iw0, "ih": ih0}
     raw = [a for a, _ in model.infer_raw(x)]
-    from postprocess import decode_dense
-
     prob = decode_dense(raw)["prob"].astype(np.float64)
     from qcert.scores import ScoreField
 
@@ -54,8 +55,10 @@ def _board_frame_fn(om, image, alpha, imgsz=640):
     centers = cell_centers(np.asarray([[imgsz // 8, imgsz // 8],
                                        [imgsz // 16, imgsz // 16],
                                        [imgsz // 32, imgsz // 32]]), imgsz)
+    # 只统计 letterbox 内容区内的杂波（padding 不是 SAR 杂波）
     _, mask_meas, info = build_omega(centers, None, guard_px=0.0,
-                                     block_px=64.0, keep=1.0, seed=0)
+                                     block_px=64.0, keep=1.0, seed=0,
+                                     valid_mask=content_mask(centers, meta))
     lam = float(np.quantile(prob[mask_meas], 1.0 - alpha))
 
     def fn():

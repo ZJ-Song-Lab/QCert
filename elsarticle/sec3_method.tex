@@ -41,15 +41,15 @@ The two modes share the same contract framework but optimize different objective
 \centering
 \caption{Two operating points of the same contract.}
 \label{tab:modes}
-\small
-\begin{tabular}{p{2.2cm}p{1.6cm}p{1.9cm}p{4.1cm}p{4.3cm}}
+\scriptsize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{1.7cm}>{\raggedright\arraybackslash}p{1.3cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
 \toprule
-Mode & Calibration pool & $\ncal$ scale & Advantage & Cost \\
+Mode & Pool & $\ncal$ scale & Advantage & Cost \\
 \midrule
 Global (Eq.~\eqref{eq:lambda-glob}) & cross-scene mixed & large ($\sim10^{5}$) & smallest calibration error of $\mathbb{E}[\Pfa]$ (E9: err 0.0185 dex) & conditional false-alarm rate varies with scene --- rough-sea $\Pfa(x)>\alpha$, candidate load degrades with sea state (E7) \\
 Per-scene (Eq.~\eqref{eq:lambda-scene}) & single scene & small ($\sim4\times10^{3}$) & $\Pfa(x)\approx\alpha$ per scene; candidate load $\approx\alpha\,n_{\mathrm{cell}}$ decoupled from sea state (E7) & large calibration variance (E9: err 0.201 dex), and constrained by the lower bound $\alpha\ge 1/(\ncal+1)$ \\
 \bottomrule
-\end{tabular}
+\end{tabularx}
 \end{table}
 
 The two modes are two legal operating points of the same contract: latency/expectation-sensitive links take the global mode, while load/tail-latency-sensitive links take the per-scene mode.
@@ -113,8 +113,8 @@ The $R$ criterion has two tiers, used uniformly throughout:
 \centering
 \caption{The three sets that must be constructed disjointly.}
 \label{tab:three-sets}
-\small
-\begin{tabular}{p{3.2cm}p{4.4cm}p{2.4cm}p{4.2cm}}
+\scriptsize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{1.5cm}>{\raggedright\arraybackslash}X@{}}
 \toprule
 Set & Construction & Use & Forbidden \\
 \midrule
@@ -122,7 +122,7 @@ Quantization calibration set $C_{\mathrm{quant}}$ & $\ge64$ real SAR images per 
 Contract calibration set $\OmC$ & clutter locations after dilating GT boxes by a guard band of $g$ px, plus target-free tiles, block-sampled & compute $\lambda(x)$ & using in-box pixels \\
 Measurement set $\Omega$ & constructed differently from $\OmC$ & report $\Pfa$ & overlapping $\OmC$ \\
 \bottomrule
-\end{tabular}
+\end{tabularx}
 \end{table}
 
 Block sampling partitions $\OmC$ into $B\times B$ blocks ($B=64$ px) and samples whole blocks with ratio $k$, mitigating inflated effective sample sizes caused by spatial correlation:
@@ -159,7 +159,7 @@ All conclusions of this paper rest on the following three assumptions, which mus
 \end{itemize}
 Under A1--A3, this paper claims: \textbf{the false-alarm contract can hold by construction in integer arithmetic, and is covered by the analytic bound in the A2 case.}
 
-\subsubsection{Deployment instantiation: what $\mu$, $\sigma$ are in our SSDD chain}
+\subsubsection{Deployment instantiation: what \texorpdfstring{$\mu$, $\sigma$}{mu and sigma} are in our SSDD chain}
 \label{sec:null-inst}
 
 The $\mu(u),\sigma(u)$ of Eq.~\eqref{eq:z} form a general framework (any per-position null model applies), and their instantiation must be stated explicitly, otherwise the integer codes $\mu_q,\sigma_q$ of the decision layer are undefined.
@@ -262,7 +262,11 @@ In our SSDD deployment instance $\sigma$ is fixed (Section~\ref{sec:null-inst}),
 The output range of the score head comes from calibration-set statistics.
 In high-clutter scenes, strong echoes push $s$ against the int8 upper bound, and many positions receive the same maximal integer --- a \textbf{tie}:
 \begin{equation}
-\text{tie}\;\Rightarrow\;\text{ranking information lost}\;\Rightarrow\;\lambda\ \text{pushed to the bound}\;\Rightarrow\; \Pfa\ \text{explodes or}\ P_d\ \text{collapses}.
+\begin{aligned}
+\text{tie}\;\Rightarrow\;\text{ranking information lost}
+&\;\Rightarrow\;\lambda\ \text{is pushed to the bound}\\
+&\;\Rightarrow\;\Pfa\ \text{explodes or}\ P_d\ \text{collapses}.
+\end{aligned}
 \label{eq:tie}
 \end{equation}
 This mechanism does not exist under FP16 and \textbf{can only be observed and audited on a fixed-point graph}.
@@ -327,13 +331,13 @@ If P1 fails, the ``$\sigma$ term dominates'' claim of Proposition~\ref{prop:boun
 In general $s/\mu/\sigma$ come from three different layers with different scales ($\Delta_s,\Delta_\mu,\Delta_\sigma$).
 Multiplying both sides of the decision $(s-\mu)/\sigma>\lambda$ by $\sigma\cdot 2^{K}/\Delta_s$ ($K$ is a fixed-point shift; 64-bit intermediates eliminate truncation) yields a \textbf{purely integer comparison}:
 \begin{equation}
-\boxed{\;
-\hat{y}(u)=\mathbb{1}\Big\{\,
-\underbrace{s_q(u)\,2^{K}}_{\text{shift}}\;-\;
-\underbrace{\Big(\tfrac{\Delta_\mu}{\Delta_s}2^{K}\Big)\,\mu_q(u)}_{\text{compile-time const.}\,\cdot\,\text{integer}}
-\;>\;
-\underbrace{\Big(\lambda\,\tfrac{\Delta_\sigma}{\Delta_s}2^{K}\Big)}_{\text{compile-time constant}}\,
-\max\!\big(\sigma_q(u),\sigma_{\min}\big)\,\Big\}}
+\boxed{
+\begin{aligned}
+\hat{y}(u)=\mathbb{1}\Big\{&
+s_q(u)\,2^{K}-\Big(\tfrac{\Delta_\mu}{\Delta_s}2^{K}\Big)\mu_q(u)\\
+&>\Big(\lambda\,\tfrac{\Delta_\sigma}{\Delta_s}2^{K}\Big)
+\max\!\big(\sigma_q(u),\sigma_{\min}\big)\Big\}
+\end{aligned}}
 \tag{3.20}
 \label{eq:int-decision-full}
 \end{equation}
@@ -366,7 +370,7 @@ Substitute $\hat s=\Delta_s s_q$, $\hat\mu=\Delta_\mu\mu_q$, $\hat\sigma=\Delta_
 With int64, none of $r s_q$, $b\mu_q$, $c\sigma_q$ overflows ($K=20$, $|s_q|,|\mu_q|,|\sigma_q|\le 2^{31}$, $|b|,|c|\le 2^{K+1}$, products $\le 2^{53}$), hence no truncation error and the equivalence holds.
 \end{proof}
 
-\subsubsection{Integer quantiles ($O(B)$, no sorting)}
+\subsubsection{Integer quantiles (\texorpdfstring{$O(B)$}{O(B)}, no sorting)}
 \label{sec:int-quantile}
 
 The key observation for calibrating $\lambda$: \textbf{a quantile needs counting, not sorting}.
@@ -515,7 +519,7 @@ The complete deployment pipeline (cf.\ Fig.~\ref{fig:pipeline}):
 \end{figure}
 
 \textbf{One-shot offline steps} (host, outside the inference loop): (i) $\OmC$ construction; (ii) integer-quantile calibration of $\lambda_{int}$ (Eq.~\eqref{eq:int-decision-simple}) or transport (Eq.~\eqref{eq:transport}).
-The inference loop runs entirely on the NPU and the host exits $\Rightarrow$ decision-layer cost $\ll 3$ ms (measured $0.024$ ms, see Section~\ref{sec:e7}).
+The inference loop runs entirely on the NPU and the host exits $\Rightarrow$ decision-layer cost $\ll 3$ ms; the $0.024$~ms value in Section~\ref{sec:e7} is a host-simulated upper bound, not an on-board kernel measurement.
 
 \subsection{Method summary}
 \label{sec:method-summary}
@@ -524,8 +528,8 @@ The inference loop runs entirely on the NPU and the host exits $\Rightarrow$ dec
 \centering
 \caption{Method components at a glance.}
 \label{tab:method-summary}
-\small
-\begin{tabular}{p{2.6cm}p{1.7cm}p{5.0cm}p{3.6cm}}
+\scriptsize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}p{1.8cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
 \toprule
 Component & Equation & Role & Irreplaceability \\
 \midrule
@@ -537,5 +541,5 @@ Integer decision & \eqref{eq:int-decision}\eqref{eq:int-decision-simple} & divis
 Integer quantile & \eqref{eq:quantile-err} & $O(n)$ sort-free calibration & per-scene feasible \\
 Threshold transport & \eqref{eq:transport} & zero-data across configurations/sensors & \textbf{no lattice on floating-point GPUs; undefinable} \\
 \bottomrule
-\end{tabular}
+\end{tabularx}
 \end{table}

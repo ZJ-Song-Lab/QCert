@@ -57,5 +57,17 @@ Thumbs.db
 *.tmp
 *.bak
 
+# ---- 归档与历史快照（体积大，不入库）----
+*.zip
+paper/latex/main.xdv
+paper/latex/qcert_zh/
+paper/latex/review_20261220/
+
 # 注意：code/results/ 下的全部 CSV/JSON/MD 实验结果**保留入库**，
 # 不在此排除。results 为论文核心交付物。
+
+# ---- 分数场实验数据（复现 Table 9c/9d 所需，保留入库）----
+!asc-sar/results/scores_hrsid_fp32/*.npz
+!asc-sar/results/scores_hrsid_int8/*.npz
+!asc-sar/results/scores_ssdd_yolo12n_fp32/*.npz
+!asc-sar/results/scores_ssdd_yolov8n_fp32/*.npz

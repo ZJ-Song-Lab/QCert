@@ -65,8 +65,8 @@ Table~\ref{tab:related} positions the related lines of work along four columns: 
 \textcircled{3} conclusions valid on fixed-point integer arithmetic;
 \textcircled{4} board-level measurements.}
 \label{tab:related}
-\small
-\begin{tabular}{lcccc}
+\scriptsize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
 \toprule
 Line of work & \textcircled{1} & \textcircled{2} & \textcircled{3} & \textcircled{4} \\
 \midrule
@@ -77,12 +77,12 @@ QAT family & mAP & \texttimes & \textcheckmark & \texttriangleup \\
 Classic CFAR (CA/OS/GO) & tail quantile ($\Pfa$) & \textcheckmark\ (pixel amplitude) & \texttimes\ (FP/DSP, no quantization) & \texttimes \\
 CFARnet & $\Pfa$ (soft penalty) & \texttriangleup & \texttimes\ (FP32) & \texttimes \\
 Conformal detection (SeqCRC) & coverage (not false alarm) & \texttimes & \texttimes\ (FP32 model) & \texttimes \\
-Cross-domain/TTA/backprop-free adaptation & mAP & \texttimes & \texttimes & \texttimes \\
-Edge SAR deployment (GPU/FPGA/Ascend) & mAP + FPS & \texttimes & \texttriangleup\ (runs, no contract) & \textcheckmark \\
+Cross-domain/\allowbreak TTA/\allowbreak backprop-free adaptation & mAP & \texttimes & \texttimes & \texttimes \\
+Edge SAR deployment (GPU/\allowbreak FPGA/\allowbreak Ascend) & mAP + FPS & \texttimes & \texttriangleup\ (runs, no contract) & \textcheckmark \\
 \midrule
 \textbf{This paper (QCert)} & \textbf{tail quantile ($\Pfa$)} & \textbf{\textcheckmark\ (zero-label null model, \emph{quantized})} & \textbf{\textcheckmark\ (by construction + analytic bound)} & \textbf{\textcheckmark\ (Atlas 200I DK measured)} \\
 \bottomrule
-\end{tabular}
+\end{tabularx}
 \end{table}
 
 How to read the table: column~\textcircled{1} separates this paper from all PTQ/QAT/detection work; column~\textcircled{2} separates it from conformal and vanilla PTQ; \textbf{column~\textcircled{3} is the new column, and it is the column that makes this paper stop holding on a Jetson}; column~\textcircled{4} provides the uniqueness evidence.

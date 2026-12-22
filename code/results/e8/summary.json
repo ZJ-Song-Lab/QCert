@@ -7,8 +7,9 @@
   "source": "dump",
   "n_scenes": 232,
   "n_boxes": 546,
+  "n_pad_cells_excluded": 593881,
   "verdict": {
-    "pd_gap_vs_best_baseline": -0.00366300366300365,
+    "pd_gap_vs_best_baseline": -0.005494505494505475,
     "pass_pd": true,
     "R": 1.0,
     "pass_R": true,

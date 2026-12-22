@@ -1,0 +1,11 @@
+{
+  "source": "ort",
+  "impl": "int8_ort",
+  "n": 1121,
+  "nc": 1,
+  "model": "d:\\dinghuibianyuan\\neural networks\\asc-sar\\runs\\hrsid\\yolo11n\\weights\\best.onnx",
+  "providers": [
+    "CPUExecutionProvider"
+  ],
+  "out": "D:\\dinghuibianyuan\\neural networks\\asc-sar\\results\\scores_hrsid_fp32"
+}

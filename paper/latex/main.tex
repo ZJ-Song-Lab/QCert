@@ -1,50 +1,53 @@
-% Applied Soft Computing (Elsevier) 投稿格式 —— elsarticle 模板
-% 编译：xelatex main.tex（需运行两次以稳定交叉引用与目录）
-\documentclass[preprint,12pt]{elsarticle}
-
-\usepackage[UTF8,fontset=windows]{ctex}
-\usepackage{amsmath,amssymb,amsfonts}
-\usepackage{graphicx}
-\usepackage{booktabs,longtable,array,calc,multirow}
-\usepackage{xcolor}
-\usepackage[font=small,labelfont=bf]{caption}
-\usepackage{hyperref}
-
-\graphicspath{{../figs/}}
-
-% pandoc 无编号表格（\LTcaptype=none）与 hyperref 兼容
-\newcounter{none}
-
-% 特殊符号路由：SimSun 覆盖的走 CJK 字体，其余走 Segoe UI Symbol
-% 希腊字母（α λ μ σ ε …）SimSun 完整支持
-\xeCJKDeclareCharClass{CJK}{"0370 -> "03FF, "2190 -> "2199, "2264, "2265,
-  "2260, "2248, "2208, "2460 -> "24FF, "2500 -> "257F, "25A0 -> "25FF}
-\usepackage{newunicodechar}
-\newfontfamily\symsymb{Segoe UI Symbol}
-\newunicodechar{⁰}{\textsuperscript{0}}
-% SimSun 缺 ⇒（U+21D2）与 −（U+2212），改走 Segoe UI Symbol
-\newunicodechar{⇒}{{\symsymb\char"21D2}}
-\newunicodechar{−}{{\symsymb\char"2212}}
-\newunicodechar{⚠}{{\symsymb\char"26A0}}
-\newunicodechar{✅}{{\symsymb\char"2705}}
-\newunicodechar{✓}{{\symsymb\char"2713}}
-\newunicodechar{✗}{{\symsymb\char"2717}}
-\newunicodechar{❌}{{\symsymb\char"274C}}
-\newunicodechar{️}{}
-
-% pandoc 生成的宏兜底
-\providecommand{\pandocbounded}[1]{#1}
-\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
-
+% !TeX program = xelatex
+% 从本目录运行两次 xelatex main.tex。图片已随附，编译不需要实验环境。
+\documentclass[preprint,11pt]{elsarticle}
+\usepackage[UTF8,heading=true,fontset=windows]{ctex}
+\usepackage{amsmath,amssymb,booktabs,array,multirow,graphicx,xcolor,needspace}
+\usepackage[font=small,labelfont=bf,labelsep=quad,skip=6pt]{caption}
+\usepackage{geometry,placeins,xurl}
+\geometry{a4paper,left=25mm,right=25mm,top=24mm,bottom=23mm,footskip=13mm}
+\usepackage[unicode,colorlinks=true,linkcolor=black,citecolor=black,urlcolor=black,
+  pdftitle={QCert 量化 SAR 舰船检测中的整数阈值迁移与虚警评估},
+  pdfauthor={Zijing Song, Xiaoyu Zhang}]{hyperref}
 \journal{Applied Soft Computing}
+\graphicspath{{../figs/}}
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+\renewcommand{\refname}{参考文献}
+\renewcommand{\topfraction}{.88}
+\renewcommand{\bottomfraction}{.7}
+\renewcommand{\floatpagefraction}{.65}
+\renewcommand{\textfraction}{.10}
+\setlength{\parindent}{2em}
+\setlength{\textfloatsep}{14pt plus 3pt minus 4pt}
+\setlength{\intextsep}{13pt plus 3pt minus 4pt}
+\setlength{\emergencystretch}{2em}
+\setlength{\bibsep}{2pt}
+\renewcommand{\arraystretch}{1.16}
+\renewcommand{\baselinestretch}{1.13}
+\raggedbottom
+\clubpenalty=6000
+\widowpenalty=6000
+\ctexset{section={format=\Large\sffamily\bfseries,beforeskip=2.1ex plus .4ex,afterskip=1.1ex},
+subsection={format=\large\sffamily\bfseries,beforeskip=1.8ex plus .4ex,afterskip=.75ex}}
+\makeatletter
+\abstracttitle{摘要}
+\keywordtitle{关键词}\keywordtitlesep{\quad}
+\def\ps@pprintTitle{\let\@oddhead\@empty\let\@evenhead\@empty
+  \def\@oddfoot{\hfil\thepage\hfil}\let\@evenfoot\@oddfoot}
+\makeatother
+\newsavebox{\qtable}
+\setcounter{topnumber}{6}
+\setcounter{bottomnumber}{4}
+\setcounter{totalnumber}{8}
+\setlength{\floatsep}{11pt plus 2pt minus 2pt}
+\newcommand{\qtprint}{\ifdim\wd\qtable>\linewidth\resizebox{\linewidth}{!}{\usebox{\qtable}}\else\usebox{\qtable}\fi}
 
 \begin{document}
-
+\hypersetup{linkcolor=black,citecolor=black,urlcolor=black}
+\pagestyle{plain}
 \begin{frontmatter}
-
-\title{QCert: Making False-Alarm Guarantees Survive Integer Quantization
-       for On-Board SAR Ship Detection}
-
+\title{QCert 量化 SAR 舰船检测中的整数阈值迁移与虚警评估}
 \author[inst1]{Zijing Song}
 \author[inst1]{Xiaoyu Zhang\corref{cor1}}
 \cortext[cor1]{Corresponding author. E-mail: zhangxiaoyu@nankai.edu.cn}
@@ -52,80 +55,21 @@
                     city={Tianjin}, postcode={300350}, country={China}}
 
 \begin{abstract}
-Deployable SAR ship detectors are calibrated in floating point but executed on
-fixed-point NPUs --- and the acceptance metric, mAP, is blind to the mismatch:
-mAP integrates over the full ranking, whereas the false-alarm rate
-$P_{fa}=10^{-3}$ lives at the 99.9th percentile, exactly the region that int8
-quantization perturbs through denominator granularity, accumulated rounding,
-and potential output saturation. We move the false-alarm contract into integer
-arithmetic. First, we derive a closed-form bound that propagates per-layer
-scale factors to $P_{fa}$, and show that for deployments with per-position null
-models the denominator of the decision statistic dominates --- a 5\%
-quantization error on the null-model scale inflates $P_{fa}$ by 1.6$\times$ at
-$\alpha=10^{-3}$; the bound is verified on all 12 error levels (our SSDD
-instance fixes the null scale, where the output-grid mechanism dominates
-instead, \S3.2.3). Second, we give a division-free integer decision rule and a
-histogram-based integer quantile estimator, so that the contract holds by
-construction on the deployed graph, the host leaves the inference loop, and the
-integer threshold is transported across quantization configurations using only
-two scale tables --- zero data, zero re-calibration. On an Atlas 200I DK A2
-(Ascend 310B) board we report: transported-threshold $P_{fa}$ drift of
-0.046--0.111 dex, versus 2.55 dex ($\sim$300$\times$) without scale
-conversion; bit-exact reproducibility of the deployed graph (rate 1.0);
-P99-latency cross-window spread of only 0.69\% (INT8 rerun; 1.76\% for the
-sensor-instrumented FP16 run with flat latency as temperature rose
-51.7$\to$53.5\,$^\circ$C) over 40-minute continuous loads (per-window
-$P_{fa}$ constancy being a direct corollary of integer determinism); per-scene
-integer quantiles cut the candidate load 4.7--4.9$\times$ under rough seas
-(transparent bucketer, rough subset of 35 frames), with a 0.024 ms decision
-layer (host-simulated upper bound) and a 1.31$\times$ INT8 speedup over FP16;
-and end-to-end compatibility with $P_d=0.991$ (7$\times$ the pixel-domain CFAR
-baseline) at only $-0.29$ mAP points. These measurements are only meaningful
-on fixed-point hardware --- and they show that a threshold should live in the
-number domain where it is executed. Code and experimental results are available at
-\url{https://github.com/tesst/qcert-sar}.
+量化部署的合成孔径雷达（SAR）舰船检测器常在后处理前按分数筛选候选位置。更换推理精度或量化校准集后，原有整数阈值代表的分数可能随编码步长而改变。本文提出 QCert，根据源配置和目标配置的步长换算阈值码，并通过移位和乘法完成局部标准化分数的整数比较。推导给出了阈值重编码的舍入误差范围，并将虚警率变化与门限附近的背景响应数量联系起来。在昇腾 310B 上运行 YOLO11n，从 FP16 切换到 INT8 后，SSDD 测试集的 $\mathrm{mAP}_{50}$ 下降 0.29 个百分点。在相同的 INT8 输出上离线比较逐图局部标准化门限，直接复用旧码使 628 745 个背景位置中的 229 857 个越阈，尺度换算后仅有 676 个越阈，与保留源浮点阈值的结果一致。换算和目标端重新标定分别命中 546 个标注框中的 340 个和 355 个。整图留出实验进一步表明，汇总虚警率接近名义值时，各图像组仍可有明显差异。整数阈值迁移能够保持门限的数值含义，其检测效果还取决于背景分布和目标响应。
 \end{abstract}
-
 \begin{keyword}
-SAR ship detection \sep constant false-alarm rate \sep post-training
-quantization \sep threshold transport \sep edge deployment \sep Ascend NPU
-\sep integer arithmetic
+SAR 舰船检测 \sep 训练后量化 \sep 阈值迁移 \sep 虚警率 \sep 整数判决
 \end{keyword}
-
 \end{frontmatter}
+\begin{center}\large\bfseries QCert for integer threshold transfer and false-alarm evaluation in quantized SAR ship detection\end{center}
+\noindent A quantized synthetic aperture radar (SAR) ship detector may use an integer threshold to select candidates before postprocessing. A change in inference precision or calibration data can change the score represented by that integer. We introduce QCert, which converts the threshold using the source and target quantization steps and compares locally standardized scores by integer multiplication and shifting. We bound the rounding error of the converted threshold and relate changes in false-alarm probability to the background mass near the threshold. On an Ascend 310B, switching YOLO11n from FP16 to INT8 reduced $\mathrm{mAP}_{50}$ on SSDD by 0.29 percentage points. In an offline comparison on identical INT8 outputs, directly reusing the FP16 threshold codes admitted 229,857 of 628,745 background positions. Conversion admitted 676, matching the decisions obtained with the original floating-point thresholds. Of 546 annotated ships, 340 were covered after conversion and 355 after target recalibration. When entire images were held out, false-alarm rates varied across folds even when the pooled rate was close to its nominal value. These findings distinguish the numerical fidelity of threshold transfer from its effect on target coverage and background alarms.
 
-% ---------- 中文摘要 ----------
-\section*{摘要（中文）}
-可部署的 SAR 舰船检测器在浮点域标定、在定点 NPU 上执行，而验收口径 mAP
-恰好看不见这一错配：mAP 是对全排序的积分，误警率 $P_{fa}=10^{-3}$ 是
-99.9\% 分位——int8 量化通过分母量化粒度、逐层舍入与潜在的输出饱和恰好只
-扰动尾部，在 mAP 上几乎不可见。本文把误警率契约搬进整数算术。首先给出
-闭式界把逐层 scale 传播为 $P_{fa}$ 漂移，并定位分母（零模型尺度）为逐
-位置零模型部署的主导机制——$\alpha=10^{-3}$ 处 5\% 的量化误差使
-$P_{fa}$ 膨胀 1.6 倍；合成验证在全部 12 个误差档成立（本文 SSDD 链路的
-零模型尺度固定，主导项转为输出网格机制，见 \S3.2.3）。随后给出无除法整
-数判决规则与直方图整数分位数估计，使契约在部署图上按构造成立、host 退
-出推理回路，并支持仅凭两份 scale 表的免数据阈值搬运。在 Atlas 200I DK
-A2（Ascend 310B）上的板级实测给出：搬运后 $P_{fa}$ 漂移 0.046--0.111
-dex，而不换算高达 2.55 dex（约 300 倍）；同一部署图逐 bit 可复现
-（bit-exact 率 1.0）；40 分钟连续负载下 P99 跨窗极差仅 0.69\%（INT8 复
-跑；FP16 带传感器运行为 1.76\%，温度 51.7$\to$53.5\,$^\circ$C 时延不涨；
-$P_{fa}$ 逐窗恒定系整数确定性的直接推论）；逐场景整数分位把粗糙海况候
-选负载压降 4.7--4.9 倍（透明分桶器 rough 子集 35 帧）、判决层仅 0.024 ms
-（host 仿真上界）、INT8 较 FP16 提速 1.31 倍；端到端检测兼容无损
-（$P_d$ 0.991，为像素域 CFAR 基线的 7 倍，mAP 仅降 0.29 点）。上述测量
-只在定点硬件上有意义——它们证明：阈值应当活在它被执行的那个数域里。代码与实验结果已开源：\url{https://github.com/tesst/qcert-sar}。
-
-\medskip
-\noindent\textbf{关键词}：SAR 舰船检测；恒定误警率；训练后量化；阈值搬
-运；边缘部署；Ascend NPU；整数算术
-
-\bigskip
-
-% ---------- 正文（pandoc 生成） ----------
 \input{body.tex}
 
-% ---------- 基金与声明 ----------
+\needspace{27\baselineskip}
+\section*{数据与代码}
+项目地址为 \url{https://github.com/ZJ-Song-Lab/qcert-int8-sar}。
+
 \section*{Funding}
 This work was supported by the National Natural Science Foundation of China under Grant 62103204.
 
@@ -140,5 +84,4 @@ The authors declare that they have no known competing financial interests or per
 \bigskip
 
 \noindent\textbf{Xiaoyu Zhang} is a Distinguished Professor and Doctoral Supervisor at the Institute of Robotics and Automatic Information Systems, College of Artificial Intelligence, Nankai University, Tianjin, China. His research encompasses aircraft guidance, underwater robot navigation, target recognition, multi-source information processing, and artificial intelligence applications. He has published more than 50 papers in international journals and serves as a director of professional organizations and as a member of a journal editorial board.
-
 \end{document}

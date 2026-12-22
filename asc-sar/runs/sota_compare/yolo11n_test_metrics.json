@@ -1,0 +1,14 @@
+{
+  "model": "yolo11n",
+  "weights": "yolo11n.pt",
+  "batch": 8,
+  "amp": true,
+  "epochs": 100,
+  "map50": 0.9862481052147096,
+  "map5095": 0.7193601227773336,
+  "precision": 0.9753881289633117,
+  "recall": 0.9435910224007533,
+  "params_M": 2.604883,
+  "gflops": 6.5671424,
+  "best": "D:\\dinghuibianyuan\\neural networks\\asc-sar\\runs\\sota_compare\\yolo11n\\weights\\best.pt"
+}

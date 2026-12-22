@@ -1,0 +1,14 @@
+{
+  "model": "yolov10n",
+  "weights": "yolov10n.pt",
+  "batch": 8,
+  "amp": true,
+  "epochs": 100,
+  "map50": 0.9844773577200076,
+  "map5095": 0.7012540539946478,
+  "precision": 0.9703991594370152,
+  "recall": 0.9377289377289377,
+  "params_M": 2.737126,
+  "gflops": 8.5870592,
+  "best": "D:\\dinghuibianyuan\\neural networks\\asc-sar\\runs\\sota_compare\\yolov10n\\weights\\best.pt"
+}

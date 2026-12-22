@@ -1,9 +1,9 @@
 """P_fa 双口径评测、分桶、bootstrap CI、P_d@P_fa（paper/04 §2 的报数口径）。
 
 三套集合严格分离（04 §1.3）：
-- ``Omega_cal``  ：契约标定集（求 lambda），来自 GT 框外 + 块抽样的**一半**块；
+- ``Omega_cal``  ：契约标定集（求 lambda），来自 GT 框外 + letterbox 内容区内 + 块抽样的**一半**块；
 - ``Omega_meas`` ：测量集，来自**另一半互不相交**的块，用于报实测 P_fa；
-- 二者都排除了 GT 框（含保护带），因此都是"杂波位置"。
+- 二者都排除了 GT 框（含保护带）与 letterbox padding，因此都是"SAR 杂波位置"。
 
 位置单位是**检测器网格中心**（N=8400 个格子），而不是原图像素。这样 FP32 与
 INT8 两条链路的 Omega 天然逐位置对齐，`R` 才有可比性。
@@ -59,11 +59,28 @@ def block_ids(centers, block_px: float = 64.0) -> np.ndarray:
     return bx * 1000003 + by
 
 
+def content_mask(centers, meta: dict) -> np.ndarray | None:
+    """网格中心是否落在 letterbox 的**有效内容区**（原图投影）内。
+
+    padding 区不是 SAR 杂波，其中的网络响应不应进入 Omega_cal / Omega_meas，
+    也不应被计作虚警。meta 缺 iw/ih 时返回 None（保持旧行为）。
+    """
+    iw, ih = meta.get("iw", 0) or 0, meta.get("ih", 0) or 0
+    if not iw or not ih:
+        return None
+    c = np.asarray(centers, dtype=np.float64)
+    ratio = float(meta.get("ratio", 1.0))
+    px, py = (float(v) for v in meta.get("pad", (0, 0)))
+    return ((c[:, 0] >= px) & (c[:, 0] <= px + float(iw) * ratio) &
+            (c[:, 1] >= py) & (c[:, 1] <= py + float(ih) * ratio))
+
+
 def build_omega(centers, boxes=None, guard_px: float = 8.0,
                 block_px: float = 64.0, keep: float = 1.0 / 64.0,
-                seed: int = 0, disjoint: bool = True):
+                seed: int = 0, disjoint: bool = True, valid_mask=None):
     """构造 (Omega_cal, Omega_meas)，两者在 disjoint=True 时互不相交。
 
+    ``valid_mask`` 为 True 的位置才是候选（letterbox 内容区）；与 GT 排除求交。
     Returns
     -------
     mask_cal, mask_meas, info(dict)
@@ -72,6 +89,11 @@ def build_omega(centers, boxes=None, guard_px: float = 8.0,
     inside = (points_in_boxes(centers, boxes, guard_px)
               if boxes is not None and len(boxes) else np.zeros(centers.shape[0], bool))
     valid = ~inside
+    n_pad = 0
+    if valid_mask is not None:
+        vm = np.asarray(valid_mask, dtype=bool)
+        n_pad = int((valid & ~vm).sum())
+        valid &= vm
     ids = block_ids(centers, block_px)
     uniq, inv = np.unique(ids[valid], return_inverse=True)
     if uniq.size < 2:
@@ -104,6 +126,7 @@ def build_omega(centers, boxes=None, guard_px: float = 8.0,
         "n_cal": int(mask_cal.sum()),
         "n_meas": int(mask_meas.sum()),
         "n_gt_cells": int(inside.sum()),
+        "n_pad_cells": int(n_pad),
         "block_px": float(block_px),
         "keep": float(keep),
         "disjoint": bool(disjoint),

@@ -1,0 +1,14 @@
+{
+  "model": "rtdetr-l",
+  "weights": "rtdetr-l.pt",
+  "batch": 8,
+  "amp": true,
+  "epochs": 100,
+  "map50": 0.9612527268234663,
+  "map5095": 0.6814208911598266,
+  "precision": 0.9285756077645263,
+  "recall": 0.8901098901098901,
+  "params_M": 32.808131,
+  "gflops": 109.8916128,
+  "best": "D:\\dinghuibianyuan\\neural networks\\asc-sar\\runs\\sota_compare\\rtdetr-l\\weights\\best.pt"
+}

@@ -1,0 +1,11 @@
+{
+  "source": "ort",
+  "impl": "int8_ort",
+  "n": 232,
+  "nc": 1,
+  "model": "D:\\dinghuibianyuan\\neural networks\\asc-sar\\runs\\sota_compare\\yolo12n\\weights\\best.onnx",
+  "providers": [
+    "CPUExecutionProvider"
+  ],
+  "out": "D:\\dinghuibianyuan\\neural networks\\asc-sar\\results\\scores_ssdd_yolo12n_fp32"
+}

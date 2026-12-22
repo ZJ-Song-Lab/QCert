@@ -1,0 +1,67 @@
+{
+  "model": "yolo12n",
+  "n_scenes": 232,
+  "n_boxes": 546,
+  "alpha": {
+    "0.001": {
+      "global": {
+        "pfa": 0.0009246915768303114,
+        "pd": 0.9945054945054945,
+        "pfa_std_across_buckets": NaN,
+        "n_fa": 600,
+        "n_clutter": 648865,
+        "n_hit": 543,
+        "n_box": 546,
+        "bucket_pfa": {
+          "all": 0.0009914507199691623
+        },
+        "lambda_global": 0.0053990924954401,
+        "key": "z_fp16"
+      },
+      "qcert_per_scene": {
+        "pfa": 0.002331763926240435,
+        "pd": 0.9743589743589743,
+        "pfa_std_across_buckets": NaN,
+        "n_fa": 1513,
+        "n_clutter": 648865,
+        "n_hit": 532,
+        "n_box": 546,
+        "bucket_pfa": {
+          "all": 0.002350662773099029
+        },
+        "lambda_global": 0.0053990924954401,
+        "key": "z_fp16"
+      }
+    },
+    "0.0001": {
+      "global": {
+        "pfa": 0.00010633953133548581,
+        "pd": 0.9743589743589743,
+        "pfa_std_across_buckets": NaN,
+        "n_fa": 69,
+        "n_clutter": 648865,
+        "n_hit": 532,
+        "n_box": 546,
+        "bucket_pfa": {
+          "all": 0.00011378563726329293
+        },
+        "lambda_global": 0.2704379447196711,
+        "key": "z_fp16"
+      },
+      "qcert_per_scene": {
+        "pfa": 0.001047983787074353,
+        "pd": 0.967032967032967,
+        "pfa_std_across_buckets": NaN,
+        "n_fa": 680,
+        "n_clutter": 648865,
+        "n_hit": 528,
+        "n_box": 546,
+        "bucket_pfa": {
+          "all": 0.0010598323408211735
+        },
+        "lambda_global": 0.2704379447196711,
+        "key": "z_fp16"
+      }
+    }
+  }
+}

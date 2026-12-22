@@ -28,9 +28,32 @@ IMGSZ = 640
 C_TYPE = {"nearshore": "#d62728", "offshore": "#1f77b4"}
 
 plt.rcParams.update({
-    "font.size": 9, "axes.grid": True, "grid.alpha": 0.3,
-    "figure.dpi": 200, "savefig.bbox": "tight",
+    "font.family": "Times New Roman", "font.serif": ["Times New Roman"],
+    "mathtext.fontset": "stix", "pdf.fonttype": 42, "ps.fonttype": 42,
+    "font.size": 9, "axes.grid": False, "grid.alpha": 0.3,
+    "figure.dpi": 300, "savefig.dpi": 300, "savefig.bbox": "tight",
+    "figure.facecolor": "white", "savefig.facecolor": "white",
+    "savefig.edgecolor": "none", "savefig.transparent": False,
+    "axes.spines.top": False, "axes.spines.right": False,
+    "axes.spines.bottom": False, "axes.spines.left": False,
 })
+
+SAR_AR = 1.5  # SAR 面板宽高比：SSDD test 内容区宽高比均值≈1.5，逐图拉伸 ≤10%，所有面板严格同尺寸
+
+
+def sar_axes(ax, img):
+    """原图直接铺满固定宽高比的面板：不显示 letterbox 灰边，所有 SAR 面板同尺寸；
+    数据坐标 = 原图像素，GT / 检测框（dump meta 即原图坐标）直接绘制，无坐标变换。"""
+    ih, iw = img.shape[:2]
+    ax.imshow(img, extent=(0, iw, ih, 0), aspect="auto", zorder=0)
+    ax.set_xlim(0, iw)
+    ax.set_ylim(ih, 0)
+    ax.set_box_aspect(1 / SAR_AR)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.grid(False)
+    for s in ax.spines.values():
+        s.set_visible(False)
 
 
 def load_csv(path):
@@ -69,9 +92,9 @@ def dets(stem, cfg="int8_calmA"):
     return json.loads(str(d["meta"])).get("boxes", []), d
 
 
-def draw_boxes(ax, boxes, color):
+def draw_boxes(ax, boxes, color, lw=0.6):
     for x1, y1, x2, y2 in boxes:
-        ax.add_patch(Rectangle((x1, y1), x2 - x1, y2 - y1, fill=False, ec=color, lw=1.4))
+        ax.add_patch(Rectangle((x1, y1), x2 - x1, y2 - y1, fill=False, ec=color, lw=lw))
 
 
 def letterbox(img):
@@ -84,6 +107,49 @@ def letterbox(img):
     out = cv2.copyMakeBorder(rs, t, dh - t, l, dw - l,
                              cv2.BORDER_CONSTANT, value=(114, 114, 114))
     return out, (l, t, nu)
+
+
+def p3_on_image(d, img):
+    """P3 objectness（80x80，覆盖 letterbox 640 画布）裁到内容区后重采样回原图尺寸。"""
+    ih, iw = img.shape[:2]
+    _, (l, t, nu) = letterbox(img)
+    p3 = d["prob"][: 80 * 80].reshape(80, 80)
+    h640 = cv2.resize(p3, (IMGSZ, IMGSZ), interpolation=cv2.INTER_CUBIC)
+    return cv2.resize(h640[t:t + nu[1], l:l + nu[0]], (iw, ih),
+                      interpolation=cv2.INTER_LINEAR)
+
+
+def trim_border(img):
+    """裁掉 SSDD 源图自带的纯白边框列/行（标注工具产物，非 SAR 内容），返回裁剪后图像与偏移。"""
+    g = img.min(axis=2)
+    col_ok = ~(g >= 250).all(axis=0)
+    row_ok = ~(g >= 250).all(axis=1)
+    if not col_ok.any() or not row_ok.any():
+        return img, 0, 0
+    x0, x1 = int(np.argmax(col_ok)), len(col_ok) - int(np.argmax(col_ok[::-1]))
+    y0, y1 = int(np.argmax(row_ok)), len(row_ok) - int(np.argmax(row_ok[::-1]))
+    return img[y0:y1, x0:x1], x0, y0
+
+
+def shift(boxes, x0, y0):
+    return [[x1 - x0, y1 - y0, x2 - x0, y2 - y0] for x1, y1, x2, y2 in boxes]
+
+
+def prep_img(stem):
+    """显示用图像：裁白边 + 仅对暗图（p99.5<100，offshore 源图 p99≈17–26）做线性拉伸，
+    亮图保持原样以免陆地过曝。仅影响可视化，不参与任何评测；返回 (img, x0, y0)，框坐标需 shift(x0, y0)。"""
+    img, x0, y0 = trim_border(load_img(stem))
+    v = float(np.percentile(img, 99.5))
+    gain = 255.0 / v if v < 100 else 1.0
+    img = np.clip(img.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+    return img, x0, y0
+
+
+def heat_rgba(h, norm, cmap):
+    """热力图转 RGBA，逐像素透明度随 objectness 增大：低响应区近乎透明，SAR 底图不被压黑。"""
+    rgba = cmap(norm(h))
+    rgba[..., 3] = 0.10 + 0.75 * norm(h)
+    return np.clip(rgba, 0, 1)
 
 
 def typical(stype, k=3):
@@ -111,21 +177,23 @@ HAN = [Line2D([], [], color="#00ff66", label="GT"),
 def gallery(stype, fname, title):
     frames = typical(stype, 3)
     print(stype, "typical:", frames)
-    fig, axes = plt.subplots(2, 3, figsize=(12.4, 8.0))
+    fig, axes = plt.subplots(2, 3, figsize=(12.6, 6.8))
     for j, st in enumerate(frames):
+        img, x0, y0 = prep_img(st)
+        gtb = shift(load_gt(st), x0, y0)
         for i, cfg in enumerate(["int8_calmA", "int8_roughB"]):
             ax = axes[i, j]
-            ax.imshow(load_img(st))
-            ax.grid(False)
-            gtb = load_gt(st)
-            db = dets(st, cfg)[0]
-            draw_boxes(ax, gtb, "#00ff66")
-            draw_boxes(ax, db, "#ff7f0e")
-            ax.set_xlabel(f"{st} | {cfg} (gt={len(gtb)}, det={len(db)})", fontsize=9)
+            sar_axes(ax, img)
+            db = shift(dets(st, cfg)[0], x0, y0)
+            draw_boxes(ax, gtb, "#00ff66", lw=1.1)
+            draw_boxes(ax, db, "#ff7f0e", lw=0.6)
+            ax.set_title(f"gt={len(gtb)}, det={len(db)}", fontsize=8.5)
     axes[0, 0].set_ylabel("calmA calibration", fontsize=10)
     axes[1, 0].set_ylabel("roughB calibration", fontsize=10)
-    axes[0, 2].legend(handles=HAN, loc="upper right", fontsize=9, frameon=False)
+    fig.legend(handles=HAN, loc="lower center", ncol=2, frameon=False, fontsize=9,
+               bbox_to_anchor=(0.5, 0.0))
     fig.suptitle(title, fontsize=11)
+    fig.subplots_adjust(left=0.05, right=0.99, bottom=0.07, top=0.90, wspace=0.08, hspace=0.30)
     fig.savefig(os.path.join(OUT, fname))
     plt.close(fig)
     return frames
@@ -133,24 +201,38 @@ def gallery(stype, fname, title):
 
 # ---------------------------------------------------------------- n3
 def overlay_scene(ns_frame, off_frame):
-    fig, axes = plt.subplots(1, 2, figsize=(9.4, 4.4))
-    for ax, st, lab in [(axes[0], ns_frame, "nearshore"),
-                        (axes[1], off_frame, "offshore")]:
-        img = load_img(st)
+    fig, axes = plt.subplots(1, 2, figsize=(9.6, 4.1))
+    heat = {}
+    for st in (ns_frame, off_frame):
+        db, d = dets(st)
+        full = load_img(st)
+        img, x0, y0 = prep_img(st)
+        h = p3_on_image(d, full)[y0:y0 + img.shape[0], x0:x0 + img.shape[1]]
+        heat[st] = (h, shift(load_gt(st), x0, y0), shift(db, x0, y0), img)
+    norm = matplotlib.colors.Normalize(vmin=min(h[0].min() for h in heat.values()),
+                                       vmax=max(h[0].max() for h in heat.values()))
+    cmap = matplotlib.colormaps["inferno"]
+    for ax, st, lab, letter in [(axes[0], ns_frame, "nearshore", "a"),
+                                (axes[1], off_frame, "offshore", "b")]:
+        img = heat[st][3]
         ih, iw = img.shape[:2]
-        _, pad = letterbox(img)
-        d = np.load(os.path.join(DUMPS, "int8_calmA", st + ".npz"), allow_pickle=True)
-        p3 = d["prob"][: 80 * 80].reshape(80, 80)
-        h640 = cv2.resize(p3, (IMGSZ, IMGSZ), interpolation=cv2.INTER_CUBIC)
-        l, t, nu = pad
-        h = cv2.resize(h640[t:t + nu[1], l:l + nu[0]], (iw, ih),
-                       interpolation=cv2.INTER_LINEAR)
-        ax.imshow(img)
-        ax.imshow(h, cmap="inferno", alpha=0.45)
-        draw_boxes(ax, load_gt(st), "#00ff66")
-        draw_boxes(ax, json.loads(str(d["meta"])).get("boxes", []), "#00ffff")
-        ax.grid(False)
-        ax.set_xlabel(f"{st} ({lab})", fontsize=9)
+        sar_axes(ax, img)
+        ax.imshow(heat_rgba(heat[st][0], norm, cmap),
+                  extent=(0, iw, ih, 0), aspect="auto", interpolation="bilinear")
+        gtb = heat[st][2]
+        draw_boxes(ax, gtb, "#00ff66", lw=1.1)
+        draw_boxes(ax, heat[st][1], "#00ffff", lw=0.6)
+        ax.set_title(f"({letter}) {lab}: {len(gtb)} GT", fontsize=9, color=C_TYPE[lab])
+    fig.subplots_adjust(left=0.02, right=0.88, bottom=0.16, top=0.90, wspace=0.08)
+    cax = fig.add_axes([0.905, 0.22, 0.015, 0.58])
+    cb = fig.colorbar(matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax)
+    cb.set_label("P3 objectness (INT8, calmA)", fontsize=8)
+    fig.legend(handles=[Line2D([], [], color="#00ff66", lw=1.2, label="GT"),
+                       Line2D([], [], color="#00ffff", lw=1.2, label="INT8 det")],
+               loc="lower center", ncol=2, frameon=False, fontsize=8,
+               bbox_to_anchor=(0.45, 0.02))
+    fig.suptitle("P3 objectness overlay: land/coastline response (nearshore) "
+                 "vs open sea (offshore)", fontsize=9.5, y=0.97)
     fig.savefig(os.path.join(OUT, "n3_heatmap_scene_overlay.png"))
     plt.close(fig)
 
@@ -160,20 +242,21 @@ def pfa_scene():
     lab7 = {r["stem"]: r["sea_state"] for r in
             load_csv(os.path.join(CODE, "results", "e7", "e7_labels.csv"))}
     pfa = load_csv(os.path.join(CODE, "results", "e7", "e7_per_frame_pfa.csv"))
-    fig, axes = plt.subplots(1, 3, figsize=(12.6, 3.6))
+    fig, axes = plt.subplots(1, 3, figsize=(12.6, 3.8))
     # (a) global int8 按场景类型
     ax = axes[0]
     x = np.arange(len(pfa))
+    yall = np.array([float(r["pfa_global_int8"]) for r in pfa]) / ALPHA
     for t, c in C_TYPE.items():
         m = np.array([STYPE[r["stem"]] == t for r in pfa])
-        y = np.array([float(r["pfa_global_int8"]) for r in pfa])[m] / ALPHA
-        ax.scatter(x[m], y, s=8, c=c, lw=0, alpha=0.5, label=t)
+        ax.scatter(x[m], yall[m], s=8, c=c, lw=0, alpha=0.5, label=t)
     ax.axhline(1.0, color="k", lw=0.8, ls="--")
     ax.axhline(2.0, color="#d62728", lw=0.8, ls=":")
     ax.set_yscale("log")
+    ax.set_ylim(yall[yall > 0].min() * 0.7, yall.max() * 4)  # 顶部留白放图例，不压散点（零值帧无法在 log 轴显示）
     ax.set_xlabel("frame index")
     ax.set_ylabel(r"$P_{\rm fa}/\alpha$ (INT8 global)")
-    ax.legend(fontsize=8, frameon=False)
+    ax.legend(fontsize=8, frameon=False, loc="upper left", markerscale=1.5)
     ax.set_title("(a) per-frame $P_{\\rm fa}$ by scene type", fontsize=9)
     # (b) 候选数分布箱线
     ax = axes[1]
@@ -216,4 +299,15 @@ if __name__ == "__main__":
                          "Offshore: open-sea scenes (GT vs INT8)")
     overlay_scene(ns_frames[0], off_frames[0])
     pfa_scene()
+    # 论文正式图编号：n1-n4 同步为 paper/figs/fig27-30
+    import shutil
+    figs = os.path.dirname(OUT)
+    for src, dst in [("n1_nearshore_gallery.png", "fig27_nearshore_gallery.png"),
+                     ("n2_offshore_gallery.png", "fig28_offshore_gallery.png"),
+                     ("n3_heatmap_scene_overlay.png", "fig29_scene_heatmap_overlay.png"),
+                     ("n4_pfa_scene_type.png", "fig30_pfa_scene_type.png")]:
+        shutil.copyfile(os.path.join(OUT, src), os.path.join(figs, dst))
+        print("synced:", dst)
     print("scene-type figures ->", OUT)
+
+

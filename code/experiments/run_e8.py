@@ -27,7 +27,8 @@
 口径
 ----
 - ``P_d`` 是**框级**：GT 框内只要有一个网格中心超过 λ 就算检出；
-- ``P_fa`` 只在纯杂波单元上统计（GT 框外扩 guard 后全部排除）；
+- ``P_fa`` 只在纯杂波单元上统计（GT 框外扩 guard 后全部排除，且只取 letterbox 内容区，
+  padding 不是 SAR 杂波）；
 - 标定集与测量集用 ``build_omega`` 的互斥抽样，避免"自己测自己"；
 - α=1e-4 时单场景样本不够，**跨场景合并**计数，结果标 ``pfa_noisy_1e-4``。
 """
@@ -40,7 +41,7 @@ import numpy as np
 
 from qcert.cfar import ca_cfar, cfar_metrics
 from qcert.pfa_eval import (boxes_to_letterbox, build_omega, cell_centers,
-                            points_in_boxes)
+                            content_mask, points_in_boxes)
 from qcert.qint import dequantize, quant_params_from_range, quantize
 
 from .common import (RESULTS, ensure_dir, gt_for, json_dump, json_load,
@@ -61,16 +62,22 @@ def _box_masks(centers, boxes, guard_px: float = 0.0):
 
 
 def _scene_record(centers, boxes, z_fp16, z_int8, seed: int, sea: str,
-                  keep: float = 0.5, guard_px: float = 8.0) -> dict:
-    """一个场景的判决统计量 + Omega 划分 + 框级 GT。"""
+                  keep: float = 0.5, guard_px: float = 8.0,
+                  valid_mask=None) -> dict:
+    """一个场景的判决统计量 + Omega 划分 + 框级 GT。
+
+    ``valid_mask``：letterbox 内容区掩码（真板 dump 必须传；合成场景无 padding 可不传）。
+    """
     mask_cal, mask_meas, info = build_omega(
-        centers, boxes, guard_px=guard_px, block_px=64.0, keep=keep, seed=seed)
+        centers, boxes, guard_px=guard_px, block_px=64.0, keep=keep, seed=seed,
+        valid_mask=valid_mask)
     return {
         "sea": sea,
         "z_fp16": np.asarray(z_fp16, dtype=np.float64),
         "z_int8": np.asarray(z_int8, dtype=np.float64),
         "cal": mask_cal, "meas": mask_meas,
         "n_cal": int(info["n_cal"]), "n_meas": int(info["n_meas"]),
+        "n_pad_cells": int(info.get("n_pad_cells", 0)),
         "box_masks": _box_masks(centers, boxes),
         "n_boxes": int(np.asarray(boxes).reshape(-1, 4).shape[0]),
     }
@@ -229,10 +236,14 @@ def _dump_scenes(fp16_dir, int8_dir, labels, keep: float = 0.5):
             centers = cell_centers(f32.head_sizes,
                                    int(f32.meta.get("imgsz", 640)))
         lb = boxes_to_letterbox(boxes, f32.meta) if len(boxes) else boxes
+        vm = content_mask(centers, f32.meta)
+        if vm is None:
+            print(f"[e8] WARN {stem}: meta 缺 iw/ih，无法排除 letterbox padding")
         z8 = q.z() if q.is_int8 else f32.z()
         recs.append(_scene_record(
             centers, lb, f32.z(), z8, i,
-            str((f32.meta or {}).get("sea_state", "all")), keep=keep))
+            str((f32.meta or {}).get("sea_state", "all")), keep=keep,
+            valid_mask=vm))
     return recs
 
 
@@ -305,6 +316,9 @@ def main(argv=None):
 
     lat = json_load(args.latency_json) if args.latency_json else {}
     mp = json_load(args.map_json) if args.map_json else {}
+    # E0 的 map.json 用 "fp32" 键（板上无 FP32 OM，实为 FP16），统一到 fp16
+    if "fp16" not in mp and "fp32" in mp:
+        mp["fp16"] = mp["fp32"]
 
     def _pct(v):
         v = float(v)
@@ -401,6 +415,7 @@ def main(argv=None):
     json_dump({
         **meta, "source": source, "n_scenes": len(recs),
         "n_boxes": int(sum(r["n_boxes"] for r in recs)),
+        "n_pad_cells_excluded": int(sum(r.get("n_pad_cells", 0) for r in recs)),
         "verdict": verdict, "pfa_noisy_1e-4": True,
         "note": ("合成场景离线自检：mAP/时延为占位，不能写作板级实测"
                  if source == "synth" else "分数场来自板级 dump"),

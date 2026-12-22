@@ -1,0 +1,12 @@
+{
+  "model": "yolo11n",
+  "data": "hrsid",
+  "batch": 8,
+  "amp": true,
+  "epochs": 100,
+  "map50": 0.9059727115793248,
+  "map5095": 0.6236522444333354,
+  "precision": 0.8979084530272861,
+  "recall": 0.8311580116634268,
+  "best": "D:\\dinghuibianyuan\\neural networks\\asc-sar\\runs\\hrsid\\yolo11n\\weights\\best.pt"
+}

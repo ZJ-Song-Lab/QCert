@@ -1,0 +1,8 @@
+platform,model,precision,map50_percent,latency_ms
+desktop,YOLOv8n,,98.57,
+desktop,YOLOv10n,,98.45,
+desktop,YOLO12n,,98.58,
+desktop,RT-DETR-L,,96.13,
+desktop,YOLO11n,,98.62,
+board,YOLO11n,FP16,98.27,45.50
+board,YOLO11n,INT8,97.98,34.68

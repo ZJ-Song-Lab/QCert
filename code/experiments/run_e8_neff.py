@@ -30,7 +30,8 @@ INT8_DIR = Path(__file__).resolve().parents[2] / "asc-sar" / "results" / "scores
 def main():
     out = ensure_dir(RESULTS / "e8")
     # 与 run_e8._dump_scenes 相同的 Omega 重建几何（keep=0.5, block=64, guard=8）
-    from qcert.pfa_eval import boxes_to_letterbox, build_omega, cell_centers
+    from qcert.pfa_eval import (boxes_to_letterbox, build_omega, cell_centers,
+                                content_mask)
     from qcert.scores import load_dir
 
     d16 = load_dir(FP16_DIR)
@@ -45,7 +46,8 @@ def main():
                    else cell_centers(f.head_sizes, int(f.meta.get("imgsz", 640))))
         lb = boxes_to_letterbox(boxes, f.meta) if len(boxes) else boxes
         mask_cal, mask_meas, info = build_omega(
-            centers, lb, guard_px=8.0, block_px=64.0, keep=0.5, seed=i)
+            centers, lb, guard_px=8.0, block_px=64.0, keep=0.5, seed=i,
+            valid_mask=content_mask(centers, f.meta))
         rows.append({
             "stem": s,
             "n_cal": int(mask_cal.sum()), "n_meas": int(mask_meas.sum()),

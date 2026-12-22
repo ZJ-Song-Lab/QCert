@@ -1,0 +1,108 @@
+\section{Discussion and conclusion}
+\label{sec:discussion}
+
+This section examines the conditions under which the QCert false-alarm contract holds, states its limitations without converting negative results into supporting evidence, and delineates the conclusions supported by the present measurements.
+
+\subsection{Discussion: when the contract holds}
+\label{sec:discussion-scope}
+
+\subsubsection{A distribution-level guarantee for edge deployment, not a pointwise guarantee}
+\label{sec:edge-guarantee}
+
+The mathematical form of the contract determines how it should be reported. Under exchangeability, Eq.~\eqref{eq:contract} gives $\mathbb{E}[\Pfa]=\alpha$ and $\mathrm{Var}(\Pfa)\leq\alpha(1-\alpha)/(\neff+1)$. Two consequences follow directly.
+
+First, the attainable nominal levels have the finite-sample lower bound $\alpha\geq1/(\ncal+1)$, set by the number of calibration positions. This boundary is shared by finite-sample quantile procedures, including conformal-style rank methods, rather than being a defect specific to QCert. The calibration pool shrinks with the block-sampling keep ratio: at keep $=0.0625$, $\ncal\approx5\times10^{2}$ and the lower bound rises to approximately $2\times10^{-3}>\alpha$, so the requested contract is unattainable at that setting. E9 measures $\Pfa=4.7\times10^{-3}$ there, on the scale imposed by this lower bound (Table~\ref{tab:e9a}); this is a confirmation of the finite-sample limit, not an anomalous failure. Spatial correlation inflates the variance but does not enter this lower bound. E9 item 3 instead folds the correlation into $\neff$: $\neff=49.8$ at keep $=1.0$ and $\neff=6$ at keep $=0.0625$, with calibration error worsening monotonically and reaching $0.674$ dex. We therefore report both $\ncal$ and $\neff$ alongside calibration results, rather than quoting only the nominal sample size.
+
+Second, the guarantee concerns a distributional tail quantity, not the behavior of every individual frame. $\Pfa$ is evaluated across scenes; an individual scene may lie above or below $\alpha$, with fluctuations controlled by the variance term in Eq.~\eqref{eq:contract}. This is the relevant quantity for on-board and edge links because expected downlink bandwidth and false-alarm review workload depend on the expected number of false alarms, not on whether every frame is individually below the nominal level. If an application instead requires $\Pfa\leq\alpha$ for every frame, the present contract does not apply directly; a conservative correction, such as Bonferroni-type per-scene shrinkage, is required and is left to future work.
+
+\subsubsection{Practical meaning of exchangeability}
+\label{sec:exchangeability}
+
+The rank argument behind Eq.~\eqref{eq:contract} requires exchangeability of the samples on $\OmC$, although it does not require independence. In SAR imagery, spatial correlation within a clutter patch and heterogeneity across sea states challenge this assumption. QCert addresses these issues through three explicit measurement and design choices:
+\begin{enumerate}
+\item \textbf{Block sampling.} Whole $64$-px blocks are sampled so that spatial correlation is represented through $\neff$, rather than being hidden by an independence assumption. E9 item 3 directly verifies the monotone relationship between the keep ratio and calibration error.
+\item \textbf{Distinct roles for the two threshold modes.} For expected calibration accuracy, the global mode of Eq.~\eqref{eq:lambda-glob} is preferable: E9 item 5 reports a global calibration error of $0.0185$ dex, about an order of magnitude below the per-scene value, while the $P_d$ difference is only $0.0035$. For candidate-load control, the per-scene mode of Eq.~\eqref{eq:lambda-scene} keeps the candidate count near $\alpha n_{\mathrm{cell}}$ and decouples it from sea state. This mechanism, together with the per-frame $\Pfa$ violation distribution, explains the $4.7$--$4.9\times$ load suppression in E7 (Section~\ref{sec:e7}). These are two legitimate operating points defined in Section~\ref{sec:contract-def}, not two benefits obtainable simultaneously from one run. In particular, E7's per-scene load result and E8/E9's global-mode accuracy results must not be combined as if they were measured at the same operating point or in the same configuration.
+\item \textbf{Sea-state-bucketed measurement.} Heterogeneity is exposed rather than averaged away. E7 isolates a rough-sea subset ($n_{\mathrm{rough}}=35$) using the transparent \texttt{SeaStateBucketer} to evaluate candidate load (Section~\ref{sec:e7}), and E8 repeats the assessment at $\alpha\in\{10^{-3},10^{-4}\}$ (Section~\ref{sec:e8}).
+\end{enumerate}
+
+These choices do not turn exchangeability into a theorem. A genuine clutter-distribution shift, such as a new sensor or a previously unseen sea-state type, can invalidate historical calibration. Rapid recalibration is therefore part of the system design: integer-domain calibration can be rerun directly, and, for configuration changes under A3, the transport rule of Eq.~\eqref{eq:transport} avoids rerunning the calibration set by using the scale tables. Neither procedure should be interpreted as evidence that an unchanged calibration remains valid under an arbitrary new clutter distribution.
+
+\subsubsection{Binding the claims to fixed-point arithmetic}
+\label{sec:fixed-point-binding}
+
+Would the same claims hold after replacing the board with a GPU? No, and this restriction is deliberate. Assumptions A1--A3 (Section~\ref{sec:assumptions}) do not jointly hold on a floating-point GPU: kernel selection can occur at runtime and floating-point accumulation order is not guaranteed, undermining bit reproducibility; moreover, even explicit-QDQ frameworks such as TensorRT and TFLite do not give the floating-point execution pipeline a global integer lattice on which the decision threshold can be rounded. Consequently:
+\begin{itemize}
+\item the fixed-point output-saturation mechanism of Section~\ref{sec:mech-sat} does not transfer to FP16/FP32 GPU execution (the FP16 range alone extends to $65504$); and
+\item the threshold-transport rule of Eq.~\eqref{eq:transport} is undefined on a floating-point GPU, because it is a pure-function mapping between integer lattices and no corresponding global lattice carries the threshold (Section~\ref{sec:transport}).
+\end{itemize}
+
+QCert therefore does not claim to be universally beneficial across hardware. Its claim is narrower and constructive: fixed-point integer arithmetic supplies exactly the determinism, readable quantization parameters, and decision lattice needed for the contract to hold by construction. This is the fixed-point-arithmetic column of Table~\ref{tab:related}. Binding the conclusions to this premise also makes them falsifiable: a counterexample must identify which of A1--A3 fails on the target hardware and which resulting claim no longer follows.
+
+\subsubsection{Levels of cross-device evidence}
+\label{sec:cross-device-evidence}
+
+All board-level measurements in this paper were obtained on one Atlas 200I DK A2 board with an Ascend 310B processor. The available portability evidence has three distinct levels, in decreasing order of directness:
+\begin{enumerate}
+\item \textbf{Repeated execution of the same \texttt{.om}.} E3 obtains a bit-exact rate of $1.0$ (Section~\ref{sec:e3}). This is the strongest evidence, but it concerns determinism within one deployment unit on one device.
+\item \textbf{Board versus x86 ONNX-Runtime INT8.} E3 reports a decision-disagreement rate of $5.8\times10^{-4}$ and ratios $R=1.00086$ and $1.00259$. Thus, cross-implementation differences exist but are small in this comparison, consistently with A2; disagreement is an acknowledged property, not a concealed implementation fault.
+\item \textbf{FP16 versus INT8.} E0 reports $R=0.969$ (Section~\ref{sec:e0}), providing a cross-precision comparison rather than cross-board evidence.
+\end{enumerate}
+
+We do not claim cross-board agreement. Decision differences among different Ascend 310B chips or CANN versions have not been measured. Proposition~\ref{prop:bound} can bound differences covered by its assumptions, but that bounding argument is not a substitute for direct multi-board validation. Until a second board is tested, cross-device statements are restricted to the three evidence levels above.
+
+\subsection{Limitations}
+\label{sec:limitations}
+
+L1--L5 concern negative or missing experimental results; L6--L7 are intrinsic boundaries of the method. Each limitation is paired with its interpretation or fallback path.
+
+\paragraph{L1: The existence gate was not met (E0).}
+The prespecified M1 existence gate, $R\geq1.5$ together with $|\Delta\mathrm{mAP}|<1$ point, was not passed. The measured ratio was $R=0.969$, with a 95\% confidence interval of $[0.901,1.033]$ containing one, and mAP decreased by only $0.29$ points. For this model and quantization configuration, INT8 and FP16 are therefore statistically indistinguishable under the measured false-alarm comparison; quantization itself is safe in this instance.
+
+This negative result does not invalidate QCert, but it precisely restricts the claim. The problem is not an inherent degradation from FP16 to INT8. It is that thresholds must be recalibrated or correctly transported after a configuration change: without scale conversion, E5 settings 1 and 2 show deviations of $0.58$ and $2.55$ dex, respectively, corresponding to the reported $3$--$300$-fold increases in $\Pfa$ (Section~\ref{sec:e5}). We therefore do not present E0's $R<1$ as evidence that quantization is dangerous.
+
+\paragraph{L2: The saturation audit was negative (E2).}
+The output-head score layers produce int32 integer codes, with the terminal dequantization operation in the dump path, so int8 truncation does not occur at those outputs. In the synthetic contrast sweep, the neck p3 layer has an isolated saturation rate of $4.9\times10^{-8}$ at the $\times2$ setting; all other layers and settings are zero. Saturation does not vary monotonically with contrast. The nearly all-zero data make a Spearman coefficient undefined, and $n=3$ is in any case insufficient to establish a trend. The board measurements likewise do not reproduce increasing saturation with sea state.
+
+For this model, saturation is therefore not the dominant failure mechanism. Because the SSDD deployment fixes $\sigma$, the denominator mechanism of Section~\ref{sec:mech-denom} is inactive, and output-grid misalignment is the dominant threat (Section~\ref{sec:mech-grid}). The denominator mechanism remains relevant to general null-model deployments and is covered by the synthetic E1/E4 evidence. E2 is accordingly reported as a negative audit, not as positive evidence for a failure mechanism, and E9 item 7 is downweighted. Saturation may still occur for other detection heads or PTQ configurations; the \texttt{run\_e2} audit remains available in the released code for reuse.
+
+\paragraph{L3: The $5\times$ criterion for propagation prediction P1 failed (E4).}
+The synthetic E4 sweep supports an empirical power-law characterization $\Delta\ln\Pfa\sim\varepsilon_\sigma^{p}$, with $p=1.96\approx2$ for the Gaussian case and $p\approx0$ for the FP16 control. However, the strict prediction that an improved configuration should reduce drift by at least $5\times$ did not pass: the drop factors range from $0.067$ to $1.85$ (Table~\ref{tab:e4}). Under the heavy-tailed t3 condition, the fitted exponent also departs from two, lying between $1.0$ and $1.5$.
+
+We therefore downgrade the dominance statement in Section~\ref{sec:mech-denom} to an empirical scaling law plus a conservative bound. Proposition~\ref{prop:bound} remains the formal bound under its stated assumptions, and all 12 E1 rows satisfy \texttt{bound\_holds}, but the theory does not identify the best quantization configuration. PTQ configuration selection remains an empirical question determined by measured scale tables; QCert supplies the measurement procedure and error bound, not a universal configuration ranking.
+
+\paragraph{L4: Cross-sensor transport was not executed (E5 setting 3).}
+E5 setting 3, zero-data transport from Sentinel-1 to GF-3, was not executed because GF-3 data were unavailable. The empirical transport conclusion is consequently limited to same-device transport across quantization configurations and calibration sets. Settings 1 and 2 provide mechanism-level evidence and Proposition~\ref{prop:bound} provides qualitative support, but cross-sensor transport remains future work and is not included as an experimentally established conclusion.
+
+\paragraph{L5: Temperature, frequency, and power telemetry are incomplete (E6).}
+The INT8 thermal-steady-state run has no sensor telemetry: under CANN 7.0.RC1 on the Ascend 310B, the relevant \texttt{npu-smi} fields are unavailable and appear as NaN in the E6 window-level records. A separate, sensor-instrumented FP16 run recorded temperatures of $51.72$--$53.49~^{\circ}$C and power of $8.84$--$8.90$~W, but it has no frequency readings. These FP16 temperature and power measurements must not be attributed to, or merged into an operating point with, the INT8 run.
+
+Likewise, constant $\Pfa$ during fixed-frame replay is only a determinism sanity check: identical integer inputs and A1 imply identical decisions, so this constancy is not independent evidence of thermal steady state. The actual thermal-steady-state evidence comes from the latency columns, notably less than $0.05$~ms variation in $T_{\mathrm{model}}$ over 40~min. These measurements support stable latency over the tested interval, but they do not directly verify the absence of frequency throttling. This is a limitation of the platform telemetry rather than a missing experimental control; future CANN versions should be used to repeat the runs with direct temperature, power, and frequency measurements for each precision configuration.
+
+\paragraph{L6: Transport requires readable scales; otherwise recalibration is required (A3).}
+Equation~\eqref{eq:transport} depends on ATC/AMCT fixing scales at compile time and exporting the \texttt{\_scale.json} artifacts, as required by A3. If a black-box deployment path does not expose these quantization parameters, zero-data transport is undefined. The fallback is full integer-domain recalibration: construct $\OmC$ and run the integer-quantile procedure of Section~\ref{sec:int-quantile}, using on the order of 256 calibration images and one offline pass. The contract itself remains valid because the integer decision rule of Eq.~\eqref{eq:int-decision} needs the calibrated $\lambda_{int}$, not readable scales at inference time. What is lost is the zero-data convenience, not the integer decision mechanism.
+
+\paragraph{L7: QCert does not promise to improve $P_d$.}
+QCert changes the decision layer and does not alter any detector weight. Detection capability is therefore determined by the underlying detector; E8 reports a $P_d$ gap of $-0.0037$, within the acceptance limit but negative in direction (Section~\ref{sec:e8}). The demonstrated benefits instead lie in system-level quantities: $4.7$--$4.9\times$ candidate-load reduction in the per-scene mode, convergent tail latency, energy of $0.239$~J per ship, and an explicitly calibrated false-alarm operating point. QCert should not be read as an accuracy-optimization method. Its focus on tail quantiles, represented by column~\textcircled{1} of Table~\ref{tab:related}, is orthogonal to mAP optimization.
+
+\subsection{Conclusion and future work}
+\label{sec:conclusion}
+
+SAR ship-detection accuracy is a mature research area, but deployment commonly lacks an explicit false-alarm contract: thresholds calibrated in floating point are transferred silently to fixed-point NPUs, while mAP-based acceptance cannot expose the resulting tail mismatch. QCert moves this contract into the integer arithmetic in which the deployed decision is executed. The supported conclusions are as follows:
+\begin{itemize}
+\item \textbf{Analytic deviation bound.} Proposition~\ref{prop:bound} propagates per-layer scales into a closed-form bound on $\Pfa$ drift. The first-order prediction $\Delta\ln\Pfa\approx z^{2}\varepsilon_\sigma$ identifies denominator granularity as a central threat for general null-model deployments; in the present fixed-$\sigma$ SSDD instance, output-grid misalignment is dominant instead (Section~\ref{sec:mech-grid}). E1 verifies the bound across all 12 error levels, while E4 provides the Gaussian and FP16-controlled scaling evidence.
+\item \textbf{Integer decision layer.} Equation~\eqref{eq:int-decision} eliminates division, floating-point operations, and sorting from the decision path. Detection and decision are fused into one static graph, removing the host from the inference loop; the $0.024$~ms decision-layer value is a host-simulated upper bound, not an on-board kernel measurement. Repeated execution of the same \texttt{.om} is bit-exact in E3 (rate $1.0$).
+\item \textbf{Zero-data threshold transport.} Using two scale tables, Eq.~\eqref{eq:transport} transports integer thresholds across quantization configurations and calibration sets on the same device. The measured post-transport drift is $0.046$--$0.111$ dex, in contrast to the $3$--$300$-fold drift without conversion in E5. This capability relies on an integer lattice and is therefore not definable on a floating-point GPU pipeline (Section~\ref{sec:transport}).
+\item \textbf{Board-level evidence.} On the Atlas 200I DK A2, E6 provides 40-min stable-latency evidence for the INT8 run; fixed-frame $\Pfa$ constancy is used only as a determinism sanity check, and the incomplete sensor telemetry is stated in L5. E7 reduces rough-sea candidate load by $4.7$--$4.9\times$ in the \textbf{per-scene mode} ($n_{\mathrm{rough}}=35$). Separately, E8 evaluates end-to-end detection compatibility in the \textbf{global mode}, reporting $P_d=0.991$, seven times the pixel-domain CFAR baseline, with an mAP decrease of $0.29$ points. These mode-specific results belong to different operating points and are not a single joint measurement.
+\end{itemize}
+
+QCert does not propose a new detector. It enables an existing detector to make an explicit false-alarm commitment on fixed-point hardware, with the threshold represented and transported in the numerical domain where it is executed.
+
+\paragraph{Future work.}
+Five directions follow directly from the present boundaries:
+\begin{enumerate}
+\item \textbf{Close the cross-sensor transport loop.} Complete E5 setting 3 with paired GF-3/Sentinel-1 score-field dumps and test whether the mechanism-level evidence survives a sensor change.
+\item \textbf{Perform direct multi-board validation.} Repeat the comparisons on a second Ascend 310B and across CANN versions, supplementing the present three levels of indirect or single-board evidence with direct measurements.
+\item \textbf{Develop conservative per-frame contracts.} Add Bonferroni-type corrections to the variance control in Eq.~\eqref{eq:contract} and investigate stronger forms that constrain every frame rather than only the distributional operating point.
+\item \textbf{Test detector independence.} Reproduce E3, E5, and E6 on additional output-head families, including RT-DETR and LSD-DETR, to assess robustness to detector architecture.
+\item \textbf{Investigate conformal-style distribution-free bounds.} Combine the generatable null model, which can provide $10^{4}$--$10^{5}$ samples, with integer-domain rank statistics to explore false-alarm bounds that relax or remove the exchangeability requirement.
+\end{enumerate}

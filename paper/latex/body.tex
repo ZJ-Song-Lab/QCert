@@ -1,3237 +1,919 @@
-\section{引言（Introduction）}\label{ux5f15ux8a00introduction}
+\FloatBarrier\needspace{5\baselineskip}
+\section{引言}
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
+合成孔径雷达（SAR）图像中的舰船常与码头、岸线及海面强散射点相邻。检测器对这些位置都可能给出较高的前景分数。边缘设备通常在后处理前筛去低分响应，留下的候选数既取决于场景中的舰船数量，也取决于背景分布的上尾。以本文的检测器为例，一幅图像产生 8\,400 个候选位置。若其中 8\,000 个属于背景，背景越阈概率由 $10^{-3}$ 增至 $10^{-2}$，每幅图的预期背景候选数就会从 8 个增至 80 个。
 
-SAR 舰船检测已高度成熟：在 SSDD 上，主流轻量检测器（YOLO 系、DETR 系）的
-mAP50 已达
-96--99\%，精度赛道接近饱和。与此同时，部署目标正在从地面工作站移向边缘与星上平台------这些平台的算力形态几乎只有一种：\textbf{定点
-NPU}。以本文使用的 Atlas 200I DK A2 为例，其 8 TOPS INT8 算力对应仅 4
-TFLOPS FP16，整板功耗约 24
-W。把一个在浮点域训练、标定、验收的检测器部署到定点硬件上，是 SAR
-检测走向实机无法绕开的一步。
+模型更新后，原有门限能否继续使用，很难从平均精度（AP）的变化中判断。假设回归框和候选集合保持不变，对全部分数施加同一个严格递增变换，候选排序以及由此计算的精确率与召回率曲线均保持不变。固定门限两侧的位置却可能发生变化。对名义虚警率为 $10^{-3}$ 的系统，阈值由背景分数的第 99.9 百分位附近的少数响应决定。即使两次推理的排序很接近，这些位置的差异仍可能改变筛选结果。
 
-问题在于：\textbf{这个检测器是被浮点世界观标定的。}
-训练后的阈值、校准流程、验收口径，全部以 FP32
-分数为对象。而部署执行的，是一张逐层仿射 int8 量化、舍入由硬件 kernel
-决定的图。我们相信''量化误差很小''------因为 mAP
-几乎不动。本文指出，这个信念建立在错误的量纲上。
+在定点判决中，门限通常由一个整数及其对应的数值单位共同表示。更换量化校准集或切换推理精度都可能改变这个单位。若新单位缩小为原来的十分之一，照搬同一个整数就会使实际门限向零收缩。对于正阈值，更多背景响应可以通过筛选。对于负阈值，门限反而升高，分数较低的舰船可能被滤除。两种现象源于同一次尺度变换，单看虚警率的升降无法判断新配置是否更适合检测任务。
 
-\textbf{误警率 \(P_{fa}\)
-由分数分布的极端上尾决定}------\(\alpha=10^{-3}\) 恰恰对应 99.9\%
-分位数------而 int8
-量化的三个机制（分母量化粒度、逐层舍入累积，以及潜在的输出饱和）恰好只扰动这个区域。mAP
-是对全部检测按分数排序后的积分，尾部 0.1\%
-的变化在其中几乎不可见。我们把这一盲区写成一条显式的不蕴含关系（式
-3.10）：
+本文提出 QCert，用于迁移已标定的整数阈值，并评估迁移对背景和目标的影响。模型切换时，QCert 根据两套量化参数恢复原整数码表示的门限，并在新尺度上重新编码。对每个候选位置，分数与局部中心的差值经移位后，与阈值码和分母码的乘积作比较。由此可以分别考察门限舍入与分数变化引起的判决差异。对于含有并列值的量化输出，我们直接统计阈值附近的背景位置，分析数值误差何时会改变虚警率。
 
-\[
-\big|\Delta\,\mathrm{mAP}\big|<1\ \text{点}\quad\not\Longrightarrow\quad R=\frac{P_{fa}^{\mathrm{INT8}}}{P_{fa}^{\mathrm{FP32}}}\approx 1 .
-\]
+我们在昇腾 Atlas 200I DK A2 上运行同一组权重的 YOLO11n，比较推理精度变化与 INT8 校准集变化两种情形。SSDD 测试集上的 $\mathrm{mAP}_{50}$ 仅下降 0.29 个百分点，而在局部标准化实验中，直接沿用 FP16 的阈值码使 INT8 背景越阈率达到 0.3656。对相同的 INT8 输出换算阈值后，该比率降至 0.001075。为确定这一变化对实际检测的含义，本文还考察标注框命中、不同场景的候选数量及连续运行时的模型时延，并在 HRSID 上复核标定方式对检测的影响。
 
-这就是本文占据的空隙：\textbf{所有 SAR 检测论文只报 mAP；所有 PTQ
-论文也只优化 mAP。尾部是两边的盲区。}
+\FloatBarrier\needspace{5\baselineskip}
+\section{相关工作}
 
-这个空隙不是思想实验。我们在真实定点板（Ascend
-310B）上测量同一模型、同一测试集的 FP16 与 INT8 两个版本：mAP50 从 98.27
-降到 97.98（−0.29 点，统计不可区分），而精度不变性比
-\(R=0.969\)------量化本身对本模型是安全的。但这恰恰暴露了范式错误的全貌：\textbf{\(R\approx1\)
-没有机制保证}。一旦量化配置或校准集改变（而非''同一 .om
-的两种精度''），浮点阈值的错误搬运会把 \(P_{fa}\) 推高 300 倍（§4.7 设置
-2
-的''不换算''列）；``量化误差很小''这一经验，对配置变化没有任何预言能力。
+\needspace{5\baselineskip}
+\subsection{舰船检测中的背景建模}
 
-为什么 \(P_{fa}\)
-值得单独守门？因为它是\textbf{运行契约}：在星载/边缘链路中，\(P_{fa}\)
-直接决定下行带宽占用、虚警复核的人工作量、以及后续跟踪器的关联负担。检测器可以对
-99\% 的场景给出漂亮 mAP，却在量化配置改变、阈值不做整数换算时漏出 300
-倍的虚警------而部署方对此一无所知，因为从来没有人标定过''量化后的检测器''。
+SSDD 和 HRSID 提供了覆盖多种目标尺度和背景条件的 SAR 舰船图像 \cite{r1,r2}。针对小目标和复杂港口背景，已有研究采用跨尺度特征融合、注意力机制和轻量化骨干网络改善舰船检测 \cite{r3,r4,r5,r6,r29,r30}。Fu 等通过特征平衡与细化增强不同尺度舰船的表示 \cite{r26}。Fast R-CNN 对预先生成的候选区域进行分类和定位 \cite{r27}。本文采用的 YOLO 检测器则在多个分辨率上密集地产生预测 \cite{r7,r28}。在这样的结构中，同一艘船可以激活多个尺度上的相邻位置。经过非极大值抑制后，这些响应可能只保留一个检测框。因此，基于检测框的平均精度与筛选前的背景响应数量描述的是检测过程中的不同环节。
 
-定点算术有一项被忽视的 redeeming property：\textbf{它是确定的、且可读。}
-同一 \texttt{.om} 在同一设备上逐 bit 可复现（本文实测 bit-exact 率
-1.0，§4.5）；每一层的量化参数（scale、zero-point）在编译期固定且对使用者可读。浮点
-GPU 没有这两条------它的 kernel
-选择是运行时的、累加顺序不固定，分数不落在任何编译期可读的整数格点上（即便
-explicit-QDQ 框架导得出 scale
-表，``阈值取整到格点''在浮点域仍无定义）。本文的全部方法，就是把误警率契约搬进这个''确定性
-+ 可读''的整数世界，使契约\textbf{按构造成立}，而不是靠实测祈祷。
+恒虚警率（CFAR）检测直接利用背景样本确定门限。参考窗内出现多个目标或横跨杂波边界时，局部背景估计会随参考单元的组成发生变化 \cite{r8}。CFARnet 将不同背景条件下检测统计量的稳定性引入学习过程 \cite{r9}。对于已完成训练的检测器，仍可在输出端估计背景分位数。这里的难点在于网络分数具有空间相关性，且不同尺度的响应可以对应同一片海面。本文在输入图像坐标上划分空间块，将各尺度上落入同一块的网格中心一起分配给标定集或测量集，以减少跨尺度重复使用同一片背景的影响。
 
-具体地，本文给出：
+\needspace{5\baselineskip}
+\subsection{量化部署与阈值标定}
 
-\begin{itemize}
-\tightlist
-\item
-  \textbf{C1　解析界与免数据阈值搬运。} 命题 2 给出误警率漂移的闭式界
-  \(\lvert\Delta P_{fa}\rvert\le L\delta\)，其中 \(\delta\) 完全由 scale
-  表算出、不需要任何新数据（§3.3.4）；一阶预言
-  \(\Delta\ln P_{fa}\approx z^2\varepsilon_\sigma\) 指出分母（零模型尺度
-  \(\sigma\)）的量化粒度主导漂移------\(\alpha=10^{-3}\) 处 \(\sigma\)
-  的 5\% 量化误差使 \(P_{fa}\) 膨胀 1.6 倍。在此之上，整数阈值可按 scale 比值在配置间纯函数搬运（式
-  3.26），\textbf{零数据、零重标定}。这项能力在浮点 GPU
-  上无处定义：搬运规则是整数格点间的纯函数映射，依赖''同 \texttt{.om} 逐
-  bit 可复现''与''scale
-  编译期可读''的合取，而浮点流水线没有承载判决阈值的全局格点（§3.6.1）。
-\item
-  \textbf{C2　无除法整数判决层。} 判决 \((s-\mu)/\sigma>\lambda\)
-  经交叉相乘化为 64 位整数比较（式
-  3.21），无除法、无浮点、无排序；配直方图整数分位数估计，标定为
-  \(O(n)\) 单遍。判决与推理合并为单一静态图，host 只做
-  DMA------实测判决层耗时 0.024 ms，比 3 ms 预算低两个数量级（§4.9）。
-\item
-  \textbf{C3　只有定点板能做的五组测量。}
-  饱和审计（E2）、跨实现判决差异与 bit-exact
-  复现（E3）、阈值搬运（E5）、40 min
-  热稳态（E6）、误警→负载耦合（E7）。这些数字在纯 GPU
-  实验中没有意义------比如''40 分钟热稳态下 \(P_{fa}\)
-  零漂移''，只在整数确定性的硬件上是定理而不是巧合。
-\end{itemize}
+量化感知训练可以通过学习截断范围、步长或偏移量改善低比特表示 \cite{r19,r20,r21}。训练后量化则可在已有权重上进行均衡和偏差校正 \cite{r22}。对于目标检测，InlierQ 利用梯度显著性区分有效特征与异常激活，减轻背景杂波和传感器噪声对量化范围的影响 \cite{r10}。在部署验证阶段，Vitis AI 将模型在加速器上的预测精度与相应基准进行比较 \cite{r11}。即便两套配置的平均精度接近，复用旧整数门限仍需知道各自的分数单位。跨平台量化推理的测量结果也表明，固定实现下的重复性与不同实现间的一致性需要分别检验 \cite{r12}。
 
-在 Atlas 200I DK A2 上，全部测量给出一致结论：搬运后 \(P_{fa}\) 贴近
-\(\alpha\)（漂移 0.046--0.111 dex，而不换算漂移最高 2.55 dex）；40 min
-连续运行 \(P_{fa}\) 逐窗恒定（整数确定性必然）、P99 跨窗极差
-0.69\%（INT8 复跑）/1.76\%（FP16 带传感器，温度 51.7→53.5 °C
-时延不涨）；粗糙海况候选负载降 4.7--4.9 倍、INT8 较 FP16 提速 1.31
-倍；端到端检测兼容无损（\(P_d\) 0.991 vs CA-CFAR 0.139，mAP 仅降 0.29
-点）。
+保形预测利用交换性下的秩关系构造预测集 \cite{r24,r25}。保形风险控制进一步考虑了单调损失的期望 \cite{r23}。序贯风险控制进一步将这一问题扩展到包含多个决策环节的目标检测流程 \cite{r13}。本文关注单个背景网格中心严格超过门限的事件。离散输出可能使大量位置具有相同分数，经验分位数的插值方式和判决是否包含等号都会影响测得的越阈比例。标定样本与测量样本来自同一幅图时，还需要区分同图估计与跨图泛化。
 
-\textbf{我们不提出新的检测器；我们让既有检测器在定点硬件上敢承诺误警率。}
+已有嵌入式 SAR 舰船检测研究通过模型压缩、量化训练或面向硬件的网络设计来降低计算开销 \cite{r14,r15}。候选筛选还会影响进入后处理的响应数量。将门限按图像调整，有可能限制复杂场景中候选数的峰值，也可能使同一目标的多尺度响应占用较大比例的候选名额。基于这一权衡，我们在测量模型时延的同时，按图像记录候选数及其覆盖的标注框，检验降低候选负载的代价。
 
-\section{相关工作（Related
-Work）}\label{ux76f8ux5173ux5de5ux4f5crelated-work}
+\FloatBarrier\needspace{5\baselineskip}
+\section{QCert 的阈值迁移与整数判决}
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
+图~\ref{fig:1} 给出了 QCert 在检测流程中的位置。同一组检测器权重分别按源配置 $A$ 和目标配置 $B$ 运行。源端从背景响应估计分位数，保存门限的整数码及其单位。更新模型时，根据两套配置的尺度参数换算门限。目标端随后只运行配置 $B$，在非极大值抑制之前对各尺度的输出逐位置判决。这样，配置变更时的门限换算与每幅图像上的候选筛选可以分开处理。
 
-\subsection{SAR
-舰船检测：饱和的精度赛道}\label{sar-ux8230ux8239ux68c0ux6d4bux9971ux548cux7684ux7cbeux5ea6ux8d5bux9053}
-
-SSDD（1160 图，RadarSat-2/TerraSAR-X/Sentinel-1 多传感器）{[}1{]} 与
-HRSID（5604 图，0.5--3 m 分辨率）{[}2{]}
-是两条主流基准。近期轻量检测器把 SSDD mAP50 推到
-96--99\%：AC-YOLO（YOLO11 基，96.7\%）{[}3{]}、BESW-YOLO（YOLOv8n
-基，97.3\%）{[}4{]}、LSD-DETR（97.3\%）{[}5{]}、LAMFDet（99.5\%）{[}6{]}。这些工作均未报告实测虚警率，更未报告量化前后虚警率的差（CFAR
-一线以 \(P_{fa}\) 为设计目标，但见 §2.2，其契约建立在像素幅度分布与浮点
-DSP 两个本文不继承的前提上）。所有深度检测方法的阈值 0.25/0.5
-是调参调出来的，没有标定程序；部署数字只有 GPU FPS 与
-FLOPs。本文的靶子正是这两条事实：mAP
-饱和且对虚警不敏感，领域需要换指标。
-
-\subsection{恒定误警检测：从 CFAR 到学习型
-CFAR}\label{ux6052ux5b9aux8befux8b66ux68c0ux6d4bux4ece-cfar-ux5230ux5b66ux4e60ux578b-cfar}
-
-经典 CFAR（CA/OS/GO/SO）{[}8{]} 对杂波幅度分布（K
-分布、G⁰、Weibull）建模像素域阈值，是''误警率契约''思想的源头。但它有两个本文不继承的假设：\textbf{它建模像素幅度而非深度检测器响应}，判别力弱，近岸/多目标场景
-CFAR 窗被污染后''恒定''即失效；\textbf{它工作在浮点或定点 DSP
-上，从不讨论''量化后的 CFAR 是否还是 CFAR''}。CFARnet {[}9{]} 把 CFAR
-思想搬进学习检测器，在损失中软惩罚零假设下分数分布的不一致，但推理仍是固定阈值、仍是
-FP32、无有限样本保证。本文的位置：\textbf{不是回到
-CFAR，也不是在损失里''鼓励''CFAR}，而是把判决阈值变成一个在整数算术上成立的可证统计量------继承契约，丢弃分布假设与浮点假设。
-
-\subsection{检测器的训练后量化：均值意义上的精度，尾部量纲上的漂移}\label{ux68c0ux6d4bux5668ux7684ux8badux7ec3ux540eux91cfux5316ux5747ux503cux610fux4e49ux4e0aux7684ux7cbeux5ea6ux5c3eux90e8ux91cfux7eb2ux4e0aux7684ux6f02ux79fb}
-
-这是本文最直接的邻居。PTQ for detection 的现状是：研究几乎全部以 mAP/AP
-为目标------Inlier-Centric PTQ（ICLR 2026）{[}10{]}
-指出检测任务的量化误差由''与目标特征相似的困难背景（inlier）``驱动，据此设计校准与重构策略，\textbf{验收口径仍是
-mAP}；Vitis AI 官方精度验证流程 {[}11{]} 要求 INT8 与浮点基线的 mAP 差
-≤1\%，否则回去改校准集------\textbf{整个生态的验收就是 mAP}；QAT
-家族以重训与标注为代价换 mAP，本文不采用。
-
-本文的切割一句话：\textbf{PTQ
-把量化误差当均值意义上的精度损失去最小化；本文把它当尾部量纲上的统计漂移去界住。}
-mAP 是对全排序的积分，\(P_{fa}=10^{-3}\) 是 99.9\% 分位------尾部误差在
-mAP 上几乎不可见（式 3.10 的不蕴含关系，§4.2
-实测）。我们不是''做得更好的 PTQ''，而是\textbf{换了一个被优化的量}。
-
-\subsection{INT8
-的可移植性：从''测量不一致''到''界住并恢复''}\label{int8-ux7684ux53efux79fbux690dux6027ux4eceux6d4bux91cfux4e0dux4e00ux81f4ux5230ux754cux4f4fux5e76ux6062ux590d}
-
-Is INT8 Portable? {[}12{]} 实测：FP32 在 1000/1000 用例上逐 bit
-一致；共享同一整数 kernel 的 INT8 也 1000/1000；但\textbf{跨
-kernel/跨平台只有 958--965/1000 一致}。这说明 INT8
-的不可移植是事实而非工程瑕疵------``在 FP32 下标定阈值、在 INT8
-上推理''在原理上就不成立。它没做的是：不一致对下游统计量（尤其尾分位数）的\textbf{解析界}；在整数域内\textbf{恢复契约}的判决规则；\textbf{免数据}把阈值搬到新配置的机制。本文恰好给出这三件（Prop.2、式
-3.21、式
-3.26），把''不一致''从''报告一个百分比''变成''可预测、可界住、可搬运的量''。
-
-\subsection{不确定性与 conformal
-prediction}\label{ux4e0dux786eux5b9aux6027ux4e0e-conformal-prediction}
-
-SeqCRC {[}13{]} 等用\textbf{带标签校准集}给出覆盖保证
-\(P(\text{真值}\in\text{预测集})\ge1-\delta\)。四点区别：①保证对象（覆盖/召回
-vs 误警）；②标签需求（需带标注校准集 vs
-零标注杂波位置）；③分布来源（留出真实样本 vs 可生成的零分布，样本量可达
-\(10^4\)--\(10^5\)，\(\alpha\)
-可更小）；④\textbf{保证作用的模型}------conformal
-的保证作用于校准时的那个浮点模型，本文的保证作用于\textbf{部署后的整数模型}，这中间隔着量化误差分析（C1），conformal
-没有这一层。诚实地说，数学工具（秩统计量/可交换性）同源，本文主动承认。
-
-\subsection{边缘/星上部署实测：只有
-FPS，没有契约}\label{ux8fb9ux7f18ux661fux4e0aux90e8ux7f72ux5b9eux6d4bux53eaux6709-fpsux6ca1ux6709ux5951ux7ea6}
-
-GPU 边缘实测已有先例：嵌入式 GPU + TensorRT 混合精度在 640×640 下达 208
-FPS、6.2 W {[}14{]}------标题含''量化感知''，但\textbf{只报 FPS 与
-mAP，不报 \(P_{fa}\)}；FPGA 在轨实现了 Stripmap 原始数据实时检测
-{[}15{]}；昇腾生态（ultralytics 官方 Ascend 集成 {[}16{]}、AMCT、ATC
-{[}18{]}）打通了 ONNX→OM
-的工具链。本文的两条空白：没有一篇测过''量化前后 \(P_{fa}\)
-变了多少''，也没有一篇测过''误警率→候选数→后处理尾时延''的耦合。本文的
-C3 五组测量（§4.4--§4.9）正是补这两条空白。
-
-\subsection{小结：四列对照}\label{ux5c0fux7ed3ux56dbux5217ux5bf9ux7167}
-
-\textbf{Table 0　相关工作对照}（① 优化对象是 mAP 还是尾分位数；②
-是否显式建模背景/杂波分布；③ 结论是否在定点整数算术上成立；④
-是否有板级实测）
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-工作线
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-① 优化对象
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-② 背景/杂波建模
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-③ 定点整数算术上成立
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-④ 板级实测
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-SAR 检测 SOTA（YOLO/DETR 系） & mAP & ❌ & ❌（从未讨论） & ❌（仅 GPU
-FPS） \\
-PTQ for detection（Inlier-Centric PTQ 等） & mAP & ⚠️（inlier 背景，仍为
-mAP 服务） & ✅（在 INT8 上） & ⚠️（多为 GPU/仿真） \\
-Is INT8 Portable? & ---（不涉及检测指标） & ❌ & ✅（测量一致性） &
-✅（多平台） \\
-QAT 家族 & mAP & ❌ & ✅ & ⚠️ \\
-经典 CFAR（CA/OS/GO） & 尾分位数（\(P_{fa}\)） & ✅（像素幅度） &
-❌（浮点/DSP，不讨论量化） & ❌ \\
-CFARnet & \(P_{fa}\)（软惩罚） & ⚠️ & ❌（FP32） & ❌ \\
-conformal 检测（SeqCRC） & 覆盖（非误警） & ❌ & ❌（FP32 模型） & ❌ \\
-跨域/TTA/免反传自适应 & mAP & ❌ & ❌ & ❌ \\
-边缘 SAR 部署（GPU/FPGA/Ascend） & mAP + FPS & ❌ &
-⚠️（跑得动，不讨论契约） & ✅ \\
-\textbf{本文 QCert} & \textbf{尾分位数（\(P_{fa}\)）} &
-✅（零标注零模型，且\textbf{被量化}） & ✅（按构造成立 + 解析界） &
-✅（Atlas 200I DK 实测） \\
-\end{longtable}
-}
-
-读法：第①列把本文与全部 PTQ/QAT/检测工作分开；第②列把它与 conformal
-和普通 PTQ 分开；\textbf{第③列是新增列，也是''换到 Jetson
-上本文就不成立''的那一列}；第④列提供唯一性证据。四列全勾是本文唯一需要的辩护。
-
-\section{方法（Method）}\label{ux65b9ux6cd5method}
-
-\begin{quote}
-本章给出 QCert
-的完整方法体系：从误警率契约的形式化（§3.1）、定点部署算术模型（§3.2），到量化破坏判决的三个机制与可证伪的误差界（§3.3），再到按构造成立的无除法整数判决层（§3.4）、整数分位数估计（§3.5）、免数据阈值搬运（§3.6）与整体静态流水线（§3.7）。
-全章围绕一个核心命题：\textbf{阈值标定在浮点域、推理在定点域，是一个静默失效的范式错误；本文把误警率契约搬进整数算术，使其在部署图上按构造成立。}
-\end{quote}
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{误警率契约与记号}\label{ux8befux8b66ux7387ux5951ux7ea6ux4e0eux8bb0ux53f7}
-
-\subsubsection{判决统计量与契约}\label{ux5224ux51b3ux7edfux8ba1ux91cfux4e0eux5951ux7ea6}
-
-设输入 SAR 场景为 \(x\)，检测器 \(f_\theta\) 输出逐位置分数场
-\(s(u)\in\mathbb{R}\)（经 sigmoid 的原始 logit 或其反变换），\(u\)
-为空间位置。引入零模型（null model）给出的逐位置一、二阶统计量
-\((\mu(u),\sigma(u))\)，定义标准化判决统计量
-
-\[
-z(u) \;=\; \frac{s(u)-\mu(u)}{\max\!\big(\sigma(u),\,\varepsilon\big)},\qquad \varepsilon>0 .
-\tag{3.1}
-\]
-
-在杂波位置集合 \(\Omega_{\mathrm{clutter}}(x)\)（不含真实目标，构造见
-§3.1.3）上，取 \(1-\alpha\) 分位数作为逐场景阈值
-
-\[
-\lambda(x) \;=\; \mathrm{Quantile}_{1-\alpha}\Big(\{\,z(u):\,u\in\Omega_{\mathrm{clutter}}(x)\,\}\Big),
-\tag{3.2}
-\]
-
-判决规则为
-
-\[
-\hat{y}(u) \;=\; \mathbb{1}\{\,z(u)>\lambda(x)\,\}.
-\tag{3.3}
-\]
-
-式 (3.2)
-给出\textbf{逐场景模式}的阈值。与之并列的是\textbf{全局模式}：把全部标定场景的杂波位置合并为混合池，取单一阈值
-
-\[
-\lambda_{\mathrm{glob}} \;=\; \mathrm{Quantile}_{1-\alpha}\Big(\bigcup_{x\in\mathcal{X}_{\mathrm{cal}}}\big\{\,z(u):\,u\in\Omega_{\mathrm{clutter}}(x)\,\big\}\Big),
-\tag{3.2a}
-\]
-
-判决时以 \(\lambda_{\mathrm{glob}}\) 替换式 (3.3) 中的
-\(\lambda(x)\)。两模式共享同一契约框架，但优化目标不同、不可兼得：
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-模式
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-标定池
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(n_{\mathrm{cal}}\) 量级
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-优点
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-代价
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-全局（式 3.2a） & 跨场景混合 & 大（\(\sim10^{5}\)） &
-\(\mathbb{E}[P_{fa}]\) 的标定误差最小（E9：err 0.0185 dex） &
-条件误警率随场景变化------粗糙海况
-\(P_{fa}(x)>\alpha\)，候选负载随海况恶化（E7） \\
-逐场景（式 3.2） & 单场景 & 小（\(\sim4\times10^{3}\)） &
-\(P_{fa}(x)\approx\alpha\) 逐场景成立，候选负载
-\(\approx\alpha\,n_{\mathrm{cell}}\) 与海况解耦（E7） &
-标定方差大（E9：err 0.201 dex），且受下界
-\(\alpha\ge 1/(n_{\mathrm{cal}}+1)\) 约束 \\
-\end{longtable}
-}
-
-二者是同一契约的两个合法运行点：期望精度敏感的链路取全局模式，负载/尾时延敏感的链路取逐场景模式。本文
-E7 的负载抑制主张用逐场景模式、E8/E9
-的精度主张用全局模式，各节分别标注，不混读。
-
-则实测像素级虚警率
-
-\[
-P_{fa}^{\mathrm{pixel}} \;=\; \frac{\#\{\,u\in\Omega:\,\hat{y}(u)=1\,\}}{|\Omega|},
-\tag{3.4}
-\]
-
-其中 \(\Omega\) 为与 \(\Omega_{\mathrm{clutter}}\) 独立构造的测量集。式
-(3.4)
-即\textbf{误警率契约}。这里必须精确陈述契约的统计含义------它不是''对任意场景恒有
-\(P_{fa}\le\alpha\)``的硬保证（有限样本下不可能），而是：
-
-\[
-\mathbb{E}[P_{fa}]=\alpha,\qquad
-\mathrm{Var}(P_{fa})\le \frac{\alpha(1-\alpha)}{n_{\mathrm{eff}}+1},
-\tag{3.5}
-\]
-
-其中 \(n_{\mathrm{cal}}\) 为参与标定的杂波位置总数，\(n_{\mathrm{eff}}\)
-为块抽样折算的有效独立块数（见 §3.1.3）。三点必须如实声明：
-
-\textbf{(i) 期望等式只需可交换，不需要独立。}
-对可交换序列，序统计量的秩论证精确给出
-\(\mathbb{E}[P_{fa}]=\alpha\)；空间相关不破坏期望，只放大方差------方差界中的
-\(n_{\mathrm{eff}}\) 即相关性的折算。可达名义水平有下界
-\(\alpha\ge 1/(n_{\mathrm{cal}}+1)\)：本文逐场景标定
-\(n_{\mathrm{cal}}\approx4\times10^{3}\)（每场景杂波 cell 数），下界
-\(\sim2\times10^{-4}\)，\(\alpha=10^{-3}\) 可达；块抽样 keep 下降时
-\(n_{\mathrm{cal}}\) 同步缩小，keep\(=1/16\) 档
-\(n_{\mathrm{cal}}\approx5\times10^{2}\)、下界升至
-\(\sim2\times10^{-3}>\alpha\)------契约在该档本不可达，E9 实测该档
-\(P_{fa}=4.7\times10^{-3}\) 恰被顶到 \(1/n_{\mathrm{cal}}\) 量级（Table
-10a），是下界的直接印证而非异常。
-
-\textbf{(ii) 契约控涨落，不控偏差。} 式 (3.5)
-的期望是相对于标定分布而言；§3.1.3 的纪律要求测量集 \(\Omega\) 与
-\(\Omega_{\mathrm{clutter}}\) 不同构造，二者间的系统性分布偏移表现为
-\(\mathbb{E}[P_{fa}]\) 对 \(\alpha\)
-的固定偏差，不在秩统计量界覆盖范围内。本文以偏离度 \(D\)（式
-3.7）如实暴露之：E0 中 FP16 的 pooled \(P_{fa}=1.60\times10^{-3}\)
-本身即偏离 \(\alpha\) 约
-60\%（标定与测量构造差异所致），与量化无关（\(R=0.969\)）。契约承诺''围绕可达工作点的涨落被界住''，工作点本身的偏差由
-\(D\) 暴露而非掩盖。
-
-\textbf{(iii) 验收口径。} 工程验收以 \(|\log_{10}(P_{fa}/\alpha)|\)
-度量守约程度，以标定噪声底（同数据完全重标定后的残余偏离，见
-§4.7/§4.11）为参照；全部标定结果附带 \(n_{\mathrm{cal}}\) 与
-\(n_{\mathrm{eff}}\)，而非只报名义 \(n\)。
-
-\subsubsection{主指标：精度不变性比}\label{ux4e3bux6307ux6807ux7cbeux5ea6ux4e0dux53d8ux6027ux6bd4}
-
-本文的核心观测量不是 mAP，而是\textbf{精度不变性比}
-
-\[
-R \;=\; \frac{P_{fa}^{\,\mathrm{INT8}}}{P_{fa}^{\,\mathrm{FP32}}},
-\qquad
-|\log_{10} R| \;\text{为报告量},
-\tag{3.6}
-\]
-
-以及\textbf{契约偏离度}
-
-\[
-D \;=\; \left|\log_{10}\frac{P_{fa}^{\,\mathrm{INT8}}}{\alpha}\right|
-\;\xrightarrow{\text{跨海况}}\; D_{\max}=\max_{\text{桶}}\,D .
-\tag{3.7}
-\]
-
-\(R\) 的判据分两级，全文统一使用：
-
-\begin{itemize}
-\tightlist
-\item
-  \textbf{存在性门} \(R\ge 1.5\)：量化使虚警率\textbf{恶化 1.5
-  倍以上}才视为''静默失效存在''的硬证据（E0 用）。\(R\approx1\) 或
-  \(R<1\) 表示未观测到恶化，判
-  NO-GO------\textbf{这不是说方法失败，而是说该配置下失效不存在}，审计如实报告阴性。
-\item
-  \textbf{不变性带} \(|\log_{10}R|\le 0.176\)（即
-  \(R\in[0.67,\,1.5]\)）：量化前后契约等价的验收带（E8 用更严的
-  \(R\le1.2\)）。搬运/判决层的全部主张都以 \(R\)
-  落在不变性带内、且偏离度 \(|D|\) 不超过标定噪声底为合格。
-\end{itemize}
-
-\subsubsection{三套必须分离的集合（防循环论证）}\label{ux4e09ux5957ux5fc5ux987bux5206ux79bbux7684ux96c6ux5408ux9632ux5faaux73afux8bbaux8bc1}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-集合
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-构造
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-用途
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-禁止
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-量化校准集 \(C_{\mathrm{quant}}\) & 三海况各 \(\ge 64\) 张真实 SAR
-图（分层） & AMCT 定 scale/range & 只取平静海况（会把 range
-定小→饱和） \\
-契约标定集 \(\Omega_{\mathrm{clutter}}\) & GT 框外扩保护带 \(g\) px
-后的杂波位置 + 无目标裁片，块抽样 & 求 \(\lambda(x)\) & 使用框内像素 \\
-测量集 \(\Omega\) & 与 \(\Omega_{\mathrm{clutter}}\) 不同构造 & 报
-\(P_{fa}\) & 与 \(\Omega_{\mathrm{clutter}}\) 重合 \\
-\end{longtable}
-}
-
-块抽样（block sampling）把 \(\Omega_{\mathrm{clutter}}\) 划成
-\(B\times B\) 块（\(B=64\) px），按比例 \(k\)
-抽取整块，缓解空间相关导致的有效样本虚高： \[
-n_{\mathrm{eff}} \;=\; \frac{|\Omega|}{B^{2}}\cdot k .
-\tag{3.8}
-\]
-
-\begin{quote}
-\textbf{关键区分}：AMCT 用''图像''选
-range，本文用''杂波位置''选分位数------两者优化的不是同一个量。这一区分本身就是本文的一条发现。
-\end{quote}
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{定点部署算术模型与三条假设}\label{ux5b9aux70b9ux90e8ux7f72ux7b97ux672fux6a21ux578bux4e0eux4e09ux6761ux5047ux8bbe}
-
-\subsubsection{逐层仿射 int8
-模型}\label{ux9010ux5c42ux4effux5c04-int8-ux6a21ux578b}
-
-检测器 \(f_\theta\) 与零模型被编译为\textbf{单一静态图}，激活为逐层仿射
-int8 量化
-
-\[
-a_q \;=\; \mathrm{clamp}\!\Big(\mathrm{round}\!\big(\tfrac{a}{\Delta_l}\big)+z_l,\,-128,\,127\Big),
-\tag{3.9}
-\]
-
-其中 \(\Delta_l\)（scale）与 \(z_l\)（zero-point）为第 \(l\)
-层的量化参数，\textbf{编译期固定且可读}。反量化为
-\(\hat{a}=\Delta_l\,(a_q-z_l)\)。对单条目输出头（三检测头
-\(\mathrm{cv3}.\{0,1,2\}\)），其量化步长按 cell
-数加权几何平均聚合为标量（见 §3.6.2）。
-
-\subsubsection{三条显式假设}\label{ux4e09ux6761ux663eux5f0fux5047ux8bbe}
-
-本文全部结论建立在以下三条假设上，论文必须显式声明：
-
-\begin{itemize}
-\tightlist
-\item
-  \textbf{A1（同设备逐位可复现）}：同一 \texttt{.om} 在同一设备上逐 bit
-  可复现（整数 kernel 确定性）。这是''热稳态不影响
-  \(P_{fa}\)``与''搬运规则可定义''的地基。
-\item
-  \textbf{A2（跨实现不一致）}：不同设备 / 不同量化配置下，int8
-  输出不保证一致（不同 kernel 累加顺序 → 舍入不同 → 尾部次序不同）。
-\item
-  \textbf{A3（量化配置可读）}：每层 \((\Delta_l,z_l)\) 与输出 range
-  对使用者可读（AMCT/ATC 产物）。
-\end{itemize}
-
-在 A1--A3
-下，本文主张：\textbf{误警率契约可以在整数算术上按构造成立，并在 A2
-的情形下被解析界覆盖。}
-
-\subsubsection{\texorpdfstring{部署实例化：本文 SSDD 链路的
-\(\mu\)、\(\sigma\)
-是什么}{部署实例化：本文 SSDD 链路的 \textbackslash mu、\textbackslash sigma 是什么}}\label{ux90e8ux7f72ux5b9eux4f8bux5316ux672cux6587-ssdd-ux94feux8defux7684-musigma-ux662fux4ec0ux4e48}
-
-式 (3.1) 的 \(\mu(u),\sigma(u)\)
-是一般化框架（任意逐位置零模型均适用），其实例化必须显式交代，否则判决层的整数码
-\(\mu_q,\sigma_q\) 无定义。本文分两个层次：
-
-\begin{itemize}
-\tightlist
-\item
-  \textbf{一般框架}：\(\mu(u),\sigma(u)\)
-  为逐位置零模型统计量（如杂波局部均值/标准差），与 \(s\)
-  一样经仿射量化（式 3.9）得整数码
-  \(\mu_q,\sigma_q\)。合成审计实验（E1/E4/E9 合成项）采用该完整形式。
-\item
-  \textbf{本文 SSDD 部署实例（全部板级实验所用）}：检测器的 raw logit
-  分数场\textbf{直接}作为判决统计量，即退化情形 \[
-  \mu(u)\equiv 0,\qquad \sigma(u)\equiv \sigma_{0}\ \ (\text{固定常数}).
-  \tag{3.9a}
-  \] 此时
-  \(\mu_q\equiv0\)、\(\sigma_q\equiv\mathrm{round}(\sigma_0/\Delta_\sigma)\)
-  为编译期常量；\(\Delta_\sigma\)
-  是\textbf{判决层自选的归一化网格}（本文取 \(1/128\)，见
-  §3.6.2），是设计参数而非 PTQ 产物。代入式
-  (3.1)，\(z(u)=s(u)/\sigma_0\)，分位数阈值 \(\lambda\) 与 \(\sigma_0\)
-  一同被吸收进 \(\lambda_{int}\)（§3.6.1），判决退化为''分数场 \(>\)
-  整数阈值''。
-\end{itemize}
-
-\textbf{这带来两个后果，必须如实声明}：
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  §3.3.1 的\textbf{分母机制（\(\varepsilon_\sigma\)
-  项）在本文部署实例中不起作用}------\(\sigma\) 是固定常数，不存在
-  \(\sigma\) 的量化误差。该机制是''采用逐位置 \(\sigma\)
-  的更一般零模型部署''下的主导威胁，由合成实验 E1/E4 覆盖；本文 SSDD
-  实例中，主导威胁是\textbf{输出网格机制}（\(\Delta_s\)，§3.3.3），这正与
-  E5 实测一致（\(\Delta_s\) 变 10× 时不换算漂移 300×）。
-\item
-  选用 logit 作判决统计量的依据：检测器经 BCE 训练后 logit
-  尾部近似单调于杂波强度，其分位数阈值即''像素级
-  CFAR-like''阈值；本文不主张 logit 是最优零模型统计量，逐位置
-  \(\mu/\sigma\) 的推广留作后续工作。
-\end{enumerate}
-
-\subsubsection{为什么 mAP
-看不见这个问题}\label{ux4e3aux4ec0ux4e48-map-ux770bux4e0dux89c1ux8fd9ux4e2aux95eeux9898}
-
-mAP 是对全部检测按分数排序后的积分，对 \(99.9\%\) 分位不敏感；而
-\(P_{fa}=\alpha=10^{-3}\) 恰恰由该分位决定。因此存在一个宽区间： \[
-\big|\Delta\,\mathrm{mAP}\big|<1\ \text{点}\quad\not\Longrightarrow\quad R\approx 1 .
-\tag{3.10}
-\] 即 mAP 几乎不动、而 \(P_{fa}\)
-可变数倍。\textbf{这就是本文占据的空隙}------现有 PTQ 研究全部在优化
-mAP。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{量化破坏判决的三个机制与误差界（C1
-理论）}\label{ux91cfux5316ux7834ux574fux5224ux51b3ux7684ux4e09ux4e2aux673aux5236ux4e0eux8befux5deeux754cc1-ux7406ux8bba}
-
-设量化扰动
-\(\hat{s}=s+e_s\)、\(\hat{\mu}=\mu+e_\mu\)、\(\hat{\sigma}=\sigma+e_\sigma\)，其中
-\[
-|e_s|\le\tfrac{\Delta_s}{2},\qquad |e_\mu|\le\tfrac{\Delta_\mu}{2},\qquad |e_\sigma|\le\tfrac{\Delta_\sigma}{2}.
-\tag{3.11}
-\]
-
-\subsubsection{机制一：分母机制（一般零模型部署的主导项；本文 SSDD
-实例中不起作用）}\label{ux673aux5236ux4e00ux5206ux6bcdux673aux5236ux4e00ux822cux96f6ux6a21ux578bux90e8ux7f72ux7684ux4e3bux5bfcux9879ux672cux6587-ssdd-ux5b9eux4f8bux4e2dux4e0dux8d77ux4f5cux7528}
-
-\begin{quote}
-\textbf{适用范围声明}：本机制要求 \(\sigma(u)\)
-为参与量化的逐位置量。本文 SSDD 部署实例中 \(\sigma\)
-为固定常数（§3.2.3），不存在该误差源；本机制针对的是采用逐位置
-\(\sigma\) 的更一般零模型部署，其数值验证由合成实验 E1/E4 承担。
-\end{quote}
-
-对式 (3.1) 一阶展开： \[
-\hat{z}-z \;\approx\; \frac{e_s-e_\mu-z\,e_\sigma}{\sigma}.
-\tag{3.12}
-\]
-
-当 \(z\) 中等偏大（判决关心的正是尾部），\(z\,e_\sigma\)
-项主导，定义\textbf{实测量化步长比} \[
-\varepsilon_\sigma \;=\; \frac{\Delta_\sigma}{2\sigma},
-\tag{3.13}
-\]
-
-则 \(\hat z-z\approx -z\,\varepsilon_\sigma\)。对高斯上尾
-\(P_{fa}(z)=1-\Phi(z)\)，由
-\(\mathrm{d}\ln(1-\Phi)/\mathrm{d}z=-\phi/(1-\Phi)\approx-(z+1/z)\) 得
-\[
-\ln\frac{P_{fa}(\hat z)}{P_{fa}(z)} \;\approx\; z^{2}\,\varepsilon_\sigma .
-\tag{3.14}
-\]
-
-式 (3.14) 是本文最重要的一阶预言：\textbf{虚警率漂移随 \(z^2\) 放大、随
-\(\varepsilon_\sigma\) 线性放大}。在
-\(\alpha=10^{-3}\)（\(z\approx 3.09\)，\(z^2\approx 9.55\)）下（一阶上界量级；E1
-实测为预言的 \(1/2\sim1/24\)，界是保守的，见 §4.3）：
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-\(\varepsilon_\sigma\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(\ln\) 倍数 \(z^2\varepsilon_\sigma\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(P_{fa}\) 倍数 \(e^{z^2\varepsilon_\sigma}\)（上界量级）
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-2\% & 0.19 & ×1.21 \\
-5\% & 0.48 & ×1.63 \\
-10\% & 0.95 & ×2.65 \\
-20\% & 1.91 & ×7.0 \\
-\end{longtable}
-}
-
-\begin{quote}
-\textbf{推论（一般框架下）}：在逐位置 \(\sigma\) 的部署中，\(\sigma\)
-的量化粒度是首要矛盾，而非 \(s\) 的精度。这给出两个设计：① \(\sigma\)
-用对数域参数化；② 判决中\textbf{消除除法}（§3.4）。
-
-\textbf{该推论的修正（如实声明）}：合成消融 E4 表明，对数域/逐通道
-\(\sigma\) 仅带来 \(\le1.85\times\) 改进，未达到预言的
-\(\ge5\times\)（P1 不成立，§4.6）。因此本文把''\(\sigma\)
-项主导''降级为\textbf{一阶标度律}（\(\Delta\ln P_{fa}\sim\varepsilon_\sigma^{\,2}\)，实测指数
-\(1.96\approx2\)，成立）与\textbf{保守经验界}（Prop.2，成立），不再主张''\(\sigma\)
-粒度改进可带来数量级收益''。本文 SSDD 部署实例中 \(\sigma\)
-固定（§3.2.3），该推论不直接适用。
-\end{quote}
-
-\subsubsection{机制二：输出饱和（定点独有）}\label{ux673aux5236ux4e8cux8f93ux51faux9971ux548cux5b9aux70b9ux72ecux6709}
-
-score head 的输出 range 由校准集统计得到。高杂波场景中强回波使 \(s\)
-撞上 int8 上界，大量位置得到同一最大整数，产生\textbf{并列（tie）}： \[
-\text{并列}\;\Rightarrow\;\text{排序信息丢失}\;\Rightarrow\;\lambda\ \text{被推到上界}\;\Rightarrow\; P_{fa}\ \text{爆炸或}\ P_d\ \text{崩塌}.
-\tag{3.15}
-\] 该机制在 FP16
-上不存在，\textbf{只能在定点图上观测与审计}。定义逐层饱和率 \[
-\mathrm{sat}_l \;=\; \frac{\#\{a_q=127\ \text{或}\ -128\}}{\#\text{elements}},
-\tag{3.16}
-\] 按层 × 按海况报告，并统计分数场最高 \(1\%\)
-内的并列数------这是''排序塌陷''的直接证据。
-
-\textbf{对策}：range 校准集必须按海况分层（三桶各 \(\ge 64\)
-张）；\(\sigma\) 与 \(s\) 分别设 range，避免共用。
-
-\subsubsection{机制三：输出网格与逐层舍入（本文 SSDD
-实例的主导项，跨设备不可移植的根源）}\label{ux673aux5236ux4e09ux8f93ux51faux7f51ux683cux4e0eux9010ux5c42ux820dux5165ux672cux6587-ssdd-ux5b9eux4f8bux7684ux4e3bux5bfcux9879ux8de8ux8bbeux5907ux4e0dux53efux79fbux690dux7684ux6839ux6e90}
-
-输出网格机制：score head 的输出落在编译期步长 \(\Delta_s\)
-的格点上（FP16 亦然------其 raw logit 精确落在 fp16
-分段均匀格点上，主体段 \(\mathrm{ulp}=2^{-7}\)，见 §3.6.2）。阈值
-\(\lambda\) 必须落在同一网格，否则判决在格点上偏移，\(P_{fa}\)
-随之跳动。\textbf{这是本文部署实例（\(\sigma\)
-固定）的主导威胁}：更换量化配置改变 \(\Delta_s\)，旧阈值在新网格上错位。
-
-叠加其上的还有逐层舍入累积：
-
-\[
-|e_s| \;\le\; \sum_{l}\frac{\Delta_l}{2}\,\kappa_l,
-\tag{3.17}
-\]
-
-\(\kappa_l\) 为第 \(l\)
-层到输出的增益。实践中该效应远小于分母机制，但它是\textbf{跨设备不可移植}的根源（A2）：不同
-kernel 的累加顺序不同 → 舍入不同 →
-尾部次序不同。这正是''搬运''而非''重算''在跨配置下必要的根本原因。
-
-\subsubsection{命题 2（误警率偏差界，Prop.
-2）}\label{ux547dux9898-2ux8befux8b66ux7387ux504fux5deeux754cprop.-2}
-
-\begin{quote}
-\textbf{命题 2}　设 \(P_{fa}(z)=1-F_z(z)\) 在
-\([\lambda-\delta,\lambda+\delta]\) 内 Lipschitz 常数为 \(L\)，则 \[
-\big|\,P_{fa}(\hat z)-P_{fa}(z)\,\big| \;\le\; L\cdot\delta,
-\qquad
-\delta \;=\; \frac{\Delta_s/2+\Delta_\mu/2+\lambda\,\Delta_\sigma/2}{\sigma}.
-\tag{3.18}
-\]
-\end{quote}
-
-\textbf{可操作形式}：\(\delta\) \textbf{完全由 scale
-表算出}（不需要任何新数据）；\(L\)
-在合成审计（分布已知）中用解析密度，在真实部署中\textbf{只用标定集
-\(\Omega_{\mathrm{clutter}}\) 的经验密度估计}------严禁用测量集
-\(\Omega\) 估 \(L\)，否则构成''用测试数据验证测试数据''的循环（§3.1.3
-的纪律在此同样适用）。
-
-\textbf{一阶近似}（式 3.14 的 Prop.2 形式）： \[
-\Delta\ln P_{fa}\;\approx\;z^{2}\,\varepsilon_\sigma .
-\tag{3.19}
-\]
-
-\textbf{可证伪预言（P1）}：\(\sigma\) 改为对数域参数化 + 逐通道 scale
-后，实测 \(\Delta\ln P_{fa}\) 应下降 \(\ge 5\times\)。若 P1
-不成立，Prop.2 的''\(\sigma\) 项主导''论断需修正------本文在 §4.6
-如实报告。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{无除法整数判决层（C2
-系统）}\label{ux65e0ux9664ux6cd5ux6574ux6570ux5224ux51b3ux5c42c2-ux7cfbux7edf}
-
-\subsubsection{除法消除（核心）}\label{ux9664ux6cd5ux6d88ux9664ux6838ux5fc3}
-
-一般情形下 \(s/\mu/\sigma\) 来自三个不同层，scale
-互不相同（\(\Delta_s,\Delta_\mu,\Delta_\sigma\)）。判决
-\((s-\mu)/\sigma>\lambda\) 两边同乘
-\(\sigma\cdot 2^{K}/\Delta_s\)（\(K\) 为定点移位，取 64
-位中间量消除截断）得\textbf{纯整数比较}：
-
-\[
-\boxed{\;
-\hat{y}(u)=\mathbb{1}\Big\{\,
-\underbrace{s_q(u)\,2^{K}}_{\text{移位}}\;-\;
-\underbrace{\Big(\tfrac{\Delta_\mu}{\Delta_s}2^{K}\Big)\,\mu_q(u)}_{\text{编译期常量}\,\cdot\,\text{整数}}
-\;>\;
-\underbrace{\Big(\lambda\,\tfrac{\Delta_\sigma}{\Delta_s}2^{K}\Big)}_{\text{编译期常量}}\,
-\max\!\big(\sigma_q(u),\sigma_{\min}\big)\,\Big\}}
-\tag{3.20}
-\]
-
-记
-\(b=\mathrm{round}(\frac{\Delta_\mu}{\Delta_s}2^{K})\)、\(c=\mathrm{round}(\lambda\frac{\Delta_\sigma}{\Delta_s}2^{K})\)、\(r=2^{K}\)，则
-\[
-\underbrace{r\,s_q - b\,\mu_q}_{\text{LHS（int64）}} \;>\;
-\underbrace{c\,\max(\sigma_q,\sigma_{\min})}_{\text{RHS（int64）}}.
-\tag{3.21}
-\]
-
-\textbf{特例}（\(\Delta_s=\Delta_\mu\)，本文 \(s\) 与 \(\mu\) 同源）：令
-\(d_q=(s_q-\mu_q)\ll k\)，判决简化为 \[
-d_q \;>\; \lambda_{int}\cdot\max(\sigma_q,\sigma_{\min}),
-\qquad
-\lambda_{int}=\mathrm{round}\!\Big(\lambda\,\tfrac{\Delta_\sigma}{\Delta_s}\,2^{k}\Big).
-\tag{3.22}
-\]
-
-\textbf{性质}：全程整数乘加，无除法、无浮点、无 \(z\) 的量化；\(2^{K}\)
-与 \(\lambda_{int}\) 编译期固定 → \textbf{图可完全静态化}。
-
-\begin{quote}
-\textbf{引理 1（判决等价性）}　设中间量取 int64，则式 (3.21)
-的整数判决与 FP32 判决
-\(\hat y=\mathbb{1}\{(s-\mu)/\max(\sigma,\sigma_{\min})>\lambda\}\)
-在量化格点上逐位置一致；二者差异仅来源于 (i) \(b,c\)
-的取整（\(\le 2^{-K}\) 相对误差），(ii) \(\sigma_q,\mu_q,s_q\)
-的量化（被 Prop.2 界覆盖）。
-
-\emph{证明要点}：将
-\(\hat s=\Delta_s s_q\)、\(\hat\mu=\Delta_\mu\mu_q\)、\(\hat\sigma=\Delta_\sigma\sigma_q\)
-代入 FP32 判决并同乘
-\(\sigma 2^K/\Delta_s>0\)（不等号方向不变），LHS−RHS 为整数值；取 int64
-则 \(r s_q\)、\(b\mu_q\)、\(c\sigma_q\)
-均无溢出（\(K=20\)、\(|s_q|,|\mu_q|,|\sigma_q|\le 2^{31}\)、\(|b|,|c|\le 2^{K+1}\)，乘积
-\(\le 2^{53}\)），故无截断误差，等价性成立。\(\blacksquare\)
-\end{quote}
-
-\subsubsection{\texorpdfstring{整数分位数（\(O(B)\)，不排序）}{整数分位数（O(B)，不排序）}}\label{ux6574ux6570ux5206ux4f4dux6570obux4e0dux6392ux5e8f}
-
-标定 \(\lambda\) 的关键观察是：\textbf{分位数不需要排序，只需要计数}。
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  NPU 上算 \(d_q(u)=(s_q-\mu_q)\cdot 2^{k}\)（或 host 整数代码）；
-\item
-  直方图：\(B\) 个桶（取 4096），按 \(d_q\) 高位索引；
-\item
-  前缀和求第 \(m=\lceil(n+1)(1-\alpha)\rceil\) 个样本所在桶；
-\item
-  桶内线性插值得 \(\lambda_{int}\)。
-\end{enumerate}
-
-\textbf{桶宽与有限样本误差}：分位数定位含两项误差------桶宽项（\(\le\)
-桶宽 \(W\)）与有限样本项。完整的 \(\alpha\) 误差界为 \[
-|\Delta\alpha|\;\le\;\underbrace{\frac{1}{B}}_{\text{桶宽}}\;+\;\underbrace{O\!\Big(\sqrt{\tfrac{\alpha}{n_{\mathrm{eff}}}}\Big)}_{\text{有限样本}},
-\tag{3.23}
-\] 第二项通常主导：\(B=4096\) 时桶宽项 \(2.4\times10^{-4}\)，但 E9 实测
-\(\alpha\) 误差 \(8.4\%\)（\(n_{\mathrm{eff}}\approx50\)），完全由
-\(n_{\mathrm{eff}}\) 解释（§4.11）。故''配插值后 \(<10^{-4}\)``只在
-\(n_{\mathrm{eff}}\)
-足够大时成立；本文如实给出两项，不再单独引用桶宽界。这让''逐场景标定''在
-1 GHz CPU/NPU 上是 \(O(n)\) 单遍，而非 \(O(n\log n)\)。
-
-\subsubsection{host-free 与 bit-exact}\label{host-free-ux4e0e-bit-exact}
-
-\begin{itemize}
-\tightlist
-\item
-  决策图与检测图合并为单一 \texttt{.om}，host 只做 DMA 与记录；
-\item
-  同一 \texttt{.om} 重复运行逐 bit 一致（A1，见 §4.5 实测 bit-exact 率 =
-  1.0）；
-\item
-  跨实现差异由 A2 承认，并由 Prop.2 界覆盖。
-\end{itemize}
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{整数域标定（首选路径）}\label{ux6574ux6570ux57dfux6807ux5b9aux9996ux9009ux8defux5f84}
-
-更强的做法是\textbf{根本不搬运}：把 \(\Omega_{\mathrm{clutter}}\)
-上的分位数直接在整数域算（§3.4.2），则 \(\lambda\)
-与推理同域，契约按构造成立。由整数码重建浮点 \(z\)（仅诊断/标定用）： \[
-\tilde z(u)=\frac{\Delta_s\,s_q(u)-\Delta_\mu\,\mu_q(u)}{\max(\Delta_\sigma\,\sigma_q(u),\,\varepsilon)},
-\qquad
-\lambda=\mathrm{Quantile}_{1-\alpha}\big(\{\tilde z(u):u\in\Omega_{\mathrm{clutter}}\}\big).
-\tag{3.24}
-\] §3.6
-的搬运规则用于\textbf{无法重跑标定}的场景（跨传感器零数据迁移）。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{免数据阈值搬运（C1
-系统）}\label{ux514dux6570ux636eux9608ux503cux642cux8fd0c1-ux7cfbux7edf}
-
-\subsubsection{搬运规则（纯函数，只依赖两份 scale
-表）}\label{ux642cux8fd0ux89c4ux5219ux7eafux51fdux6570ux53eaux4f9dux8d56ux4e24ux4efd-scale-ux8868}
-
-浮点阈值 \(\lambda\)（\(z\) 域）→ 某配置下的整数阈值： \[
-\lambda_{int} \;=\; \mathrm{round}\!\Big(\lambda\cdot\frac{\Delta_\sigma}{\Delta_s}\cdot 2^{k}\Big).
-\tag{3.25}
-\]
-
-若已有旧整数阈值 \(\lambda_{int}^{old}\)（旧配置
-\((\Delta_s^{old},\Delta_\sigma^{old})\)），换到新配置
-\((\Delta_s^{new},\Delta_\sigma^{new})\) 只需 \[
-\boxed{\;
-\lambda_{int}^{new} \;=\; \mathrm{round}\!\Big(
-\lambda_{int}^{old}\cdot
-\frac{\Delta_\sigma^{new}}{\Delta_\sigma^{old}}\cdot
-\frac{\Delta_s^{old}}{\Delta_s^{new}}\Big)\;}
-\tag{3.26}
-\]
-
-反变换（诊断用）： \[
-\lambda \;=\; \frac{\lambda_{int}\,\Delta_s}{\Delta_\sigma\,2^{k}} .
-\tag{3.27}
-\]
-
-\textbf{这就是''免数据''的含义}：更换量化配置 / 更换校准集 /
-更换设备时，只需读出新 scale 并重算一个整数
-\(\lambda_{int}\)，\textbf{不需要重跑标定集}。这正是''只有这类板子能做''的能力------该规则是\textbf{整数格点之间的纯函数映射}，其存在性依赖
-A1（格点上逐 bit 可复现）与 A3（scale 编译期可读）的合取。浮点 GPU
-流水线没有承载判决阈值的全局格点（kernel 累加顺序由运行时决定），即便
-explicit-QDQ 框架（TensorRT/TFLite）同样能导出 scale
-表，``阈值取整到格点''这一操作在浮点域也无定义------\textbf{故搬运规则在浮点
-GPU 上无处定义，而非仅因 scale 不可读。}
-
-\textbf{部署实例中的退化形式}（本文 SSDD 链路，\(\sigma\)
-固定）：\(\Delta_\sigma\) 不随配置变化（§3.2.3）\(\Rightarrow\) 式
-(3.26) 中 \(\Delta_\sigma^{new}/\Delta_\sigma^{old}=1\)，搬运简化为 \[
-\lambda_{int}^{new}\;=\;\mathrm{round}\!\Big(\lambda_{int}^{old}\cdot\frac{\Delta_s^{old}}{\Delta_s^{new}}\Big),
-\tag{3.26a}
-\] 即整数阈值随输出网格步长\textbf{反比}搬运。式 (3.26a) 是 E5
-全部实测所用的形式。
-
-\textbf{FP16 端的 \(\Delta_s\)}：FP16 并非''无量化''------raw logit
-精确落在 fp16 分段均匀格点上，量测 cell 主体段 \([-16,-8)\) 的
-\(\mathrm{ulp}=2^{-7}=0.0078125\)（probe 残差全 0）。故 FP16→INT8
-的搬运同样适用式 (3.26a)，其中 \(\Delta_s^{old}\) 取该 ulp。这是 E5
-设置2 的定义依据。
-
-\subsubsection{输出头步长聚合}\label{ux8f93ux51faux5934ux6b65ux957fux805aux5408}
-
-对三输出头 \(\mathrm{cv3}.\{0,1,2\}\)（\(640\) 输入下 cell 数
-\(80^2/40^2/20^2=6400/1600/400\)），标量步长取 cell 数加权几何平均： \[
-\Delta_s \;=\; \exp\!\Big(\frac{\sum_{l=0}^{2} w_l\,\ln d_l}{\sum_l w_l}\Big),
-\qquad (w_0,w_1,w_2)=(6400,1600,400),
-\tag{3.28}
-\] \(d_l\) 为第 \(l\) 头 \(\mathrm{cv3}.l.2\)
-的量化步长。\(\Delta_\sigma\) 取判决层 \(\sigma\) 网格（本文
-\(1/128\)，\textbf{判决层自选的设计常数，不在 PTQ
-范围、不随模型配置变化}）。
-
-\subsubsection{一阶搬运误差}\label{ux4e00ux9636ux642cux8fd0ux8befux5dee}
-
-搬运引入的额外 \(z\) 域偏差由\textbf{格点取整}产生（式 3.25/3.26 中
-round 的残差，经式 3.27 反变换回 \(z\) 域）： \[
-|\Delta z_{\mathrm{transport}}| \;\le\; \frac{\Delta_s}{2\,\Delta_\sigma\, 2^{k}} .
-\] 由
-\(\mathrm{d}\ln P_{fa}/\mathrm{d}z \approx -(z+1/z)\)（§3.3.1），一阶搬运误差按两种情形分别给出。
-
-\textbf{一般零模型部署}（逐位置 \(\sigma\) 参与量化，§3.3.1 机制一）：σ
-取整偏置 \(z^2\varepsilon_\sigma\)
-中\textbf{随配置变化的部分}在搬运后成为残余误差，与格点取整项叠加： \[
-\big|\Delta\ln P_{fa}^{\,\mathrm{transport}}\big|
-\;\lesssim\;
-\underbrace{z^{2}\,\big|\varepsilon_\sigma^{\mathrm{new}}-\varepsilon_\sigma^{\mathrm{old}}\big|}_{\text{σ 取整偏置的跨配置差}}
-\;+\;
-\underbrace{(z+1/z)\,\frac{\Delta_s}{2\,\Delta_\sigma\, 2^{k}}}_{\text{格点取整}} .
-\tag{3.29}
-\]
-
-\textbf{部署实例的退化形式}（本文 SSDD 链路，\(\sigma\equiv\sigma_0\)
-固定、\(\Delta_\sigma=1/128\)
-为判决层设计常数，二者均不随配置变化）：\(\varepsilon_\sigma^{\mathrm{new}}=\varepsilon_\sigma^{\mathrm{old}}\)，式
-(3.29) 首项\textbf{恒为零}------σ
-取整的残余偏置在整数域标定中已被吸收（标定跑在真实整数流水线，§3.5；其任意残余对两配置完全相同，在跨配置搬运中抵消），不构成搬运误差：
-\[
-\big|\Delta\ln P_{fa}^{\,\mathrm{transport}}\big|
-\;\lesssim\;(z+1/z)\,\frac{\Delta_s}{2\,\Delta_\sigma\, 2^{k}}
-\;\approx\;z\,\frac{\Delta_s}{2\,\Delta_\sigma\, 2^{k}} .
-\tag{3.29a}
-\]
-
-故在 SSDD 实例中搬运误差只剩格点取整一项，由设计参数 \(2^{k}\)
-完全控制（\(2^k\) 取大则任意压小）。这与 §3.3.1
-的适用范围声明一致：分母机制在 SSDD 实例中不起作用，式 (3.29)
-首项不出现；SSDD 实例的搬运精度由 E5 实测（§4.7）。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{整体静态流水线}\label{ux6574ux4f53ux9759ux6001ux6d41ux6c34ux7ebf}
-
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.2 QCert 整体静态流水线：在线 NPU 回路与一次性离线标定/搬运。}]{fig2_pipeline.png}
-\caption*{Fig.2 QCert 整体静态流水线：在线 NPU
-回路与一次性离线标定/搬运。}
+\includegraphics[width=1\linewidth,height=.43\textheight,keepaspectratio]{01_architecture.pdf}
+\caption{QCert 整体结构。源端用背景分数标定门限。橙色路径将阈值码换算到目标配置，绿色路径用新码筛选候选位置。板端输出为三尺度概率，后续计算在保存的输出上离线复核。}\label{fig:1}
 \end{figure}
 
-完整部署流水线（Fig.2 对应）：
+\needspace{5\baselineskip}
+\subsection{背景分数与门限估计}
 
-\begin{verbatim}
-SAR 图 x
-   │
-   ▼
-[f_θ + 零模型]  ←── 单一静态 .om（int8，A3 scale 可读）
-   │  s_q, μ_q, σ_q（整数码）
-   ▼
-[整数判决层]  式 (3.21)：r·s_q − b·μ_q > c·σ_q   （无除法/无浮点/int64）
-   │  ŷ（bit 图）
-   ▼
-[NMS / 连通域]  ←── host-free，host 只做 DMA
-   │
-   ▼
-检出舰船 + 实测 P_fa ≈ α（契约）
-\end{verbatim}
+输入图像经等比例缩放和补边后为 $640\times640$ 像素。三个输出头分别给出 $80\times80$、$40\times40$ 和 $20\times20$ 个前景概率。记位置 $u$ 为尺度、行和列组成的三元组，将其映射到输入图像中相应网格单元的中心。令 $p(u)$ 为该位置的概率，$\tilde p$ 为将其截断至 $[10^{-12},1-10^{-12}]$ 后的值。阈值迁移实验采用对数几率 $s$ 及其标准化分数 $z$，
 
-\textbf{一次性离线步骤}（host，不进推理回路）：①
-\(\Omega_{\mathrm{clutter}}\) 构造；② 整数分位数标定
-\(\lambda_{int}\)（式 3.22）或搬运（式 3.26）。推理回路全程在 NPU，host
-退出 → 判决层耗时 \(\ll 3\) ms（实测 \(0.024\) ms，见 §4.9）。
+\begin{equation}\label{eq:1}
+s(u)=\log\frac{\tilde p(u)}{1-\tilde p(u)},\qquad
+z(u)=\frac{s(u)-\mu(u)}{\sigma(u)},\qquad \sigma(u)>0 .
+\end{equation}
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
+直接用对数几率判决时，取 $\mu=0,\ \sigma=1$。这样可以保留检测器输出的次序。对于海面与岸线响应差异较大的图像，还可用局部统计量调整分数。在同一片 $64\times64$ 像素的区域内，三个尺度依次覆盖 $8\times8$、$4\times4$、$2\times2$ 个位置。将这 84 个对数几率组成向量 $S_b$，块内所有位置共用
 
-\subsection{方法要点小结}\label{ux65b9ux6cd5ux8981ux70b9ux5c0fux7ed3}
+\begin{equation}\label{eq:2}
+\mu_b=\operatorname{med}(S_b),\qquad
+\sigma_b=\max\!\left(\operatorname{std}(S_b),\,
+10^{-3}\max\!\left(\operatorname{med}_{s\in S_b}|s|,10^{-6}\right)\right).
+\end{equation}
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-组件
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-公式
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-作用
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-不可替代性
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-契约 & (3.4)(3.5) & 定义 \(\mathbb{E}[P_{fa}]=\alpha\)（期望意义）及
-\(\alpha\ge1/(n_{\mathrm{cal}}+1)\) 下界 & 区别于 mAP 优化 \\
-双模式阈值 & (3.2)(3.2a) & 全局保期望精度 / 逐场景均衡负载 &
-同一契约的两个运行点 \\
-分母机制 & (3.13)(3.14) &
-\(\Delta\ln P_{fa}\approx z^2\varepsilon_\sigma\)（一般零模型部署） &
-指导设计方向；SSDD 实例不适用 \\
-Prop.2 & (3.18) & 闭式误差界，\(\delta\) 由 scale 表算出 &
-区别于工程调参 \\
-整数判决 & (3.21)(3.22) & 无除法、无排序、host-free、bit-exact &
-定点板独有 \\
-整数分位 & (3.23) & \(O(n)\) 不排序标定 & 逐场景可行 \\
-阈值搬运 & (3.26) & 免数据跨配置/传感器 & \textbf{浮点 GPU
-无格点承载，无从定义} \\
-\end{longtable}
-}
+计算标准差时，方差分母取块内位置总数 84。式~\eqref{eq:2} 在筛选背景之前应用，因而推理时无须知道目标位置。舰船密集时，强目标也参与了局部尺度的估计，可能压低同一块内较弱目标的标准化分数。图~\ref{fig:1} 中的三尺度分支展示了这种局部处理方式。
 
-\section{实验（Experiments）}\label{ux5b9eux9a8cexperiments}
+量化校准图像用于估计网络内部的激活范围。要在输出端标定判决门限，还需从分数场中选取背景样本。本文剔除中心落入补边区或扩展标注框的单元，将剩余位置按空间块划分为标定集 $\mathcal C$ 和测量集 $\mathcal M$。两个集合互不重叠。由于相邻块仍可能共享感受野，这种划分保留了同图相关性。将不同图像的标定位置合并可得到全局门限，仅使用当前图像的标定块则得到逐图门限。
 
-\begin{quote}
-本章按 E0--E9
-报告全部实验。每项含：目的、协议、数据表、判定与对创新点的支撑。所有数字与
-\texttt{code/results/e*/summary.json} 一致。
-\textbf{核心结论}：整数阈值搬运（C1）与整数判决层（C2）在真实定点板上使误警率契约按构造成立------搬运后
-\(P_{fa}\) 贴近 \(\alpha\)、漂移被 Prop.2 界覆盖、40 min 连续负载下 P99
-跨窗极差
-0.69\%（INT8）/1.76\%（FP16）（无热稳态劣化）、粗糙海况候选负载降
-4.7--4.9×、检测兼容性无损。
-\end{quote}
+将 $\mathcal C$ 内的 $n$ 个分数按升序记为 $z_{(1)},\ldots,z_{(n)}$。对于名义虚警率 $\alpha$，取 $r=1+(n-1)(1-\alpha)$、$j=\lfloor r\rfloor$ 和 $\gamma=r-j$。由相邻两个次序统计量线性插值得到门限 $\lambda$，
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
+\begin{equation}\label{eq:3}
+\lambda=(1-\gamma)z_{(j)}+\gamma z_{(\min(j+1,n))},\qquad
+D(u)=\mathbf 1\{z(u)>\lambda\}.
+\end{equation}
 
-\subsection{实验设置}\label{ux5b9eux9a8cux8bbeux7f6e}
+严格大于使等于门限的响应全部留在背景一侧。若标定分数互异，则恰有 $\lceil(n-1)\alpha\rceil$ 个标定位置超过门限。当 $(n-1)\alpha<1$ 时，插值只涉及最大值和次大值，一处强散射即可明显改变门限。在连续且可交换的样本中，新观测严格超过第 $j$ 个次序统计量的概率为 $(n+1-j)/(n+1)$，这一秩关系不能直接套用到插值门限及存在并列值的离散输出上。本文在测量集上另行估计背景越阈率，
 
-\subsubsection{平台与软件栈}\label{ux5e73ux53f0ux4e0eux8f6fux4ef6ux6808}
+\begin{equation}\label{eq:4}
+\widehat P_{\mathrm{fa}}=\frac{1}{|\mathcal M|}\sum_{u\in\mathcal M}D(u).
+\end{equation}
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}ll@{}}
-\toprule\noalign{}
-项 & 值 \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-开发板 & Atlas 200I DK A2（单板，非集群）{[}17{]} \\
-NPU & Ascend 310B \\
-推理框架 & ACL，batch=1，预热 50 / 测 500 \\
-CANN & 7.0.RC1 \\
-PTQ & AMCT / modelslim {[}18{]}（ONNX 末端 Dequant +
-\texttt{\_scale.json}） \\
-编译 & ATC，输入 NCHW \(1{\times}3{\times}640{\times}640\) \\
-浮点基线 & ONNX-Runtime INT8 / FP32（x86 交叉核对） \\
-\end{longtable}
-}
+若参与排序的判决分数仅有 $K$ 个已知离散取值，可用直方图累计计数来定位式~\eqref{eq:3} 的两个秩，时间复杂度为 $O(n+K)$，存储量为 $O(K)$。当不同块的分母不同时，单独对分子计数会改变分数排序。为使两种标定方式可比较，本文在迁移实验中直接对完整分数计算线性分位数。
 
-\begin{quote}
-\textbf{单板纪律}：跨实现对照用 \{同 \texttt{.om} 重复运行, ONNX-Runtime
-INT8, FP32\} 三点，显式标注平台差异，不冒充多板实测。
-\textbf{遥测说明}：E7 批次经 npu-smi 采得功率 9.31 W；E6 批次 npu-smi
-遥测字段缺失（CANN 7.0.RC1 对 310B 不提供温度/频率/功率读数），E6
-以时延列（\(T_{model}\)/P99）佐证无降频。两处不可混用，本文按批次如实标注。
-\end{quote}
+\needspace{5\baselineskip}
+\subsection{跨配置阈值换算}
 
-\subsubsection{模型与量化配置}\label{ux6a21ux578bux4e0eux91cfux5316ux914dux7f6e}
+量化模型采用仿射表示。对步长 $\Delta_l>0$、零点 $a_{0,l}$ 和整数码 $q_l$，重构值为 $\Delta_l(q_l-a_{0,l})$。即便同一设备重复执行同一模型时输出完全一致，更换校准集后，各层的步长和舍入位置也可能改变。阈值换算需要知道源端和目标端采用的分数定义、步长、零点处理规则及移位位数。两端的分数必须具有相同含义。例如，局部标准化阈值不能直接用作原始对数几率的阈值。
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}ll@{}}
-\toprule\noalign{}
-项 & 值 \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-检测器 & YOLO11n {[}7{]}，单类 ship，SSDD 基线 {[}1{]} \\
-输入 & \(640{\times}640\)，归一化 \\
-输出头 & 3 个 \(\mathrm{cv3}.\{0,1,2\}\)（cell 数 6400/1600/400） \\
-量化节点数 & 88（含三个输出头） \\
-INT8 OM 输出 dtype & float32（末端 Dequant，与 FP16 同 dump 链路） \\
-量化 OM & FP16 / INT8（基线）/ INT8-calmA / INT8-roughB（E5 设置1） \\
-\end{longtable}
-}
+判决层以 $\Delta_s$ 编码分数及局部中心，以 $\Delta_\sigma$ 编码分母。三个输出头的卷积步长通常不同。为了让三个尺度共用同一阈值，INT8 配置用输出头的量化步长 $d_l$ 构造代表值
 
-\subsubsection{数据与三套分离集合}\label{ux6570ux636eux4e0eux4e09ux5957ux5206ux79bbux96c6ux5408}
+\begin{equation}\label{eq:5}
+\Delta_s=\exp\!\left(\frac{\sum_{l=1}^3 N_l\log d_l}{\sum_{l=1}^3 N_l}\right),
+\qquad (N_1,N_2,N_3)=(6400,1600,400).
+\end{equation}
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-集合
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-构造
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-规模
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-SSDD 主集 & 官方 928 train / 232 test（尾号 1/9 协议） & test 232
-图，\(640{\times}640\) \\
-\(C_{\mathrm{quant}}\) & 三海况各 \(\ge 64\) 张分层 & 与
-\(\Omega_{\mathrm{clutter}}\) 分离 \\
-\(\Omega_{\mathrm{clutter}}\) & GT 框外扩 \(g{=}8\) px +
-无目标裁片，块抽样 \(B{=}64\) px & 求 \(\lambda\) \\
-\(\Omega\) & 与 \(\Omega_{\mathrm{clutter}}\) 不同构造 &
-\(n_{\mathrm{meas}}=949703\) \\
-E5 校准集 A/B & calm-256 / rough-256（不同海况比例） & 各 256 图 \\
-\end{longtable}
-}
+按位置数加权的几何平均使对数步长的加权平方偏差最小。FP16 配置则取对数几率区间 $[-16,-8)$ 内的典型浮点间距 $2^{-7}$ 作为参考。这些步长定义了离线判决的编码单位。板端返回的浮点概率经式~\eqref{eq:1} 反算后不一定恰好落在该网格上。
 
-Fig.8 以单场景给出上述构造的直观图示：GT 框外扩 \(g{=}8\) px
-邻域（红）从测量集剔除，64 px 块抽样按 keep=0.5 构成标定池
-\(\Omega_{\mathrm{cal}}\)（灰），其余单元构成测量集
-\(\Omega_{\mathrm{meas}}\)（蓝）。
+令 $k$ 为比较时的左移位数。每个阈值码表示的分数增量为 $h$，标定出的浮点门限 $\lambda$ 编码为整数 $T$，
 
-\begin{figure}
+\begin{equation}\label{eq:6}
+h=\frac{\Delta_s}{2^k\Delta_\sigma},\qquad
+T=\operatorname{round}(\lambda/h).
+\end{equation}
+
+若保留了原始门限 $\lambda_A$，可直接在目标端编码。若只保留源端阈值码 $T_A$，则已知的门限为 $h_AT_A$。图~\ref{fig:2} 所示的换算过程将这一数值投影到目标配置的阈值网格，
+
+\begin{equation}\label{eq:7}
+T_B=\operatorname{round}\!\left(T_A\frac{h_A}{h_B}\right),\qquad
+\lambda_{\mathrm{tr}}=h_BT_B .
+\end{equation}
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.8 Ω 协议示意（场景 000059，letterbox 640）：GT guard 邻域（红）剔除，块抽样标定池 Ω\_cal（灰）与测量集 Ω\_meas（蓝）。}]{sample_omega.png}
-\caption*{Fig.8 Ω 协议示意（场景 000059，letterbox 640）：GT guard
-邻域（红）剔除，块抽样标定池 Ω\_cal（灰）与测量集 Ω\_meas（蓝）。}
+\includegraphics[width=1\linewidth,height=.43\textheight,keepaspectratio]{02_scale_transfer.pdf}
+\caption{阈值单位的计算与跨配置换算。右侧以 $h_A/h_B=2.4$ 为例，源端整数 3 在目标刻度上对应 7.2，取最近整数后写入 7。虚线标出直接复用 3 时的门限。}\label{fig:2}
 \end{figure}
 
-\subsubsection{全局审计参数与验收标准}\label{ux5168ux5c40ux5ba1ux8ba1ux53c2ux6570ux4e0eux9a8cux6536ux6807ux51c6}
+式~\eqref{eq:7} 只在配置切换时执行，计算过程不读取目标图像。两端均取 $k=16$、$\Delta_\sigma=1/128$ 时，换算比例简化为 $\Delta_{s,A}/\Delta_{s,B}$。如果直接写入 $T_A$，目标端实际使用的门限为 $h_BT_A$，相对源端已编码门限缩放了 $h_B/h_A$ 倍。
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 2\tabcolsep) * \real{0.5000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 2\tabcolsep) * \real{0.5000}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-参数
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-值
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-名义虚警率 \(\alpha\) & \(10^{-3}\)（主），\(10^{-4}\)（E8 附加） \\
-keep / guard / block & 0.5 / 8 px / 64 px \\
-bootstrap & 场景级 1000 次 → 95\% CI \\
-\textbf{R 判据（两级，全文统一）} & 存在性门 \(R\ge1.5\)（E0）；不变性带
-\(\|\log_{10}R\|\le0.176\)（E8 用更严 \(R\le1.2\)） \\
-E5 验收 & 搬运漂移 \(\le 1.5\times\) 重标定噪声底漂移（噪声底定义见
-§4.7.5） \\
-E6 验收 & \(P_{fa}\) 漂移 \(\|\log_{10}\|<0.15\)；P99 漂移 \(<15\%\) \\
-契约守约度量 & 偏离度 \(\|\log_{10}(P_{fa}/\alpha)\|\)，以
-\(n_{\mathrm{eff}}\) 决定的噪声底为参照（§3.1.1） \\
-\end{longtable}
-}
+在不截断且不溢出的条件下，最近整数舍入使每次编码的误差至多为本端的半个单位。将目标端的舍入误差乘以 $h_B$，再加上源端编码时已经产生的误差，可得
 
-\subsubsection{两个工作点：检测指标 vs 契约指标（mAP
-盲区的实验对应）}\label{ux4e24ux4e2aux5de5ux4f5cux70b9ux68c0ux6d4bux6307ux6807-vs-ux5951ux7ea6ux6307ux6807map-ux76f2ux533aux7684ux5b9eux9a8cux5bf9ux5e94}
+\begin{equation}\label{eq:8}
+|\lambda_{\mathrm{tr}}-h_AT_A|\le h_B/2,\qquad
+|\lambda_{\mathrm{tr}}-\lambda_A|\le (h_A+h_B)/2 .
+\end{equation}
 
-本文全章使用两类指标，工作点不同，不可混读：
+式~\eqref{eq:8} 的第一个上界衡量本次更新引入的误差，第二个上界还计入了源端舍入的影响。若无法恢复旧码的单位，同一个整数便可能对应多种门限，此时需要保留原始浮点门限或在目标配置上重新标定。
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-指标类
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-工作点
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-本文取值
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-对分数分布的敏感度
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-检测指标（mAP/P/R） & 常规检测工作点（置信度阈值 0.25，NMS 回路） & E0
-板上 mAP：calmA P=0.5804、R=0.9853 & 体部区域，\textbf{对尾部不敏感} \\
-契约指标（\(P_{fa}\)、偏离度） & 杂波分数分布的 \(1-\alpha\)
-分位（\(\alpha=10^{-3}\)，E8 附加 \(10^{-4}\)） & 判决层输出超过 λ
-的比例 & 极端尾部，\textbf{mAP 完全不可见}（§3.2.4） \\
-\end{longtable}
-}
+\needspace{5\baselineskip}
+\subsection{无除法整数判决}
 
-因此''mAP 几乎不变而 \(P_{fa}\) 漂移
-60\%``（E0）不构成矛盾：二者是同一分数分布在不同工作点的泛函。这一分离正是本文研究空隙（mAP
-盲区，§3.2.4）的实验呈现，后文 E0/E8 的所有对照均按此口径解读。
+换算后的门限由一幅图像的 8\,400 个位置共享。将 $s,\mu$ 按同一步长量化并扣除零点，得到有符号整数 $q_s,q_\mu$。分母码取 $q_\sigma=\max\{1,\operatorname{round}(\sigma/\Delta_\sigma)\}$。利用 $q_\sigma>0$ 以及式~\eqref{eq:6}，在重构分数上比较门限可以写成
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
+\begin{equation}\label{eq:9}
+\frac{\Delta_s(q_s-q_\mu)}{\Delta_\sigma q_\sigma}>h_BT_B
+\quad\Longleftrightarrow\quad
+2^k(q_s-q_\mu)>T_B q_\sigma .
+\end{equation}
 
-\subsection{\texorpdfstring{{[}E0{]} 存在性：量化对 \(P_{fa}\) 与 mAP
-的解耦（Fig.1 / Fig.9--10 / Table
-1）}{{[}E0{]} 存在性：量化对 P\_\{fa\} 与 mAP 的解耦（Fig.1 / Fig.9--10 / Table 1）}}\label{e0-ux5b58ux5728ux6027ux91cfux5316ux5bf9-p_fa-ux4e0e-map-ux7684ux89e3ux8026fig.1-fig.910-table-1}
+这里的步长均取自目标配置。将左侧不等式两边同乘正数 $2^k\Delta_\sigma q_\sigma/\Delta_s$ 即得右式。两边在相同的重构数值上给出完全一致的判决。若与量化前的浮点结果比较，还须计入 $s,\mu,\sigma$ 及门限的舍入误差。
 
-\textbf{目的}：验证''mAP 几乎不动，而 \(P_{fa}\)
-可能漂移''这一核心空隙是否存在。 \textbf{协议}：同一 SSDD test 232
-图，同一 \(\Omega\)、同一 \(\alpha=10^{-3}\)，FP16 与 INT8 OM 各 dump
-分数场，各标定 \(\lambda\) 并测 \(P_{fa}\)，同算
-mAP50。\(n_{\mathrm{meas}}=949703\)。浮点参照取板级 FP16 OM（FP32 ONNX
-的 x86 交叉核对见 §4.5 E3）。
-
-\textbf{Table 1　E0 存在性（真实板级 dump）}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}llll@{}}
-\toprule\noalign{}
-指标 & FP16 & INT8 & 量 \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-\(P_{fa}\) & \(1.6025{\times}10^{-3}\) & \(1.5531{\times}10^{-3}\) &
---- \\
-\textbf{\(R=P_{fa}^{INT8}/P_{fa}^{FP16}\)} & --- & --- &
-\textbf{0.9691} \\
-\(R\) 95\% CI & --- & --- & \([0.9014,\,1.0334]\)（median 1.0） \\
-\(D=|\log_{10}(P_{fa}/\alpha)|\) & 0.3313 & 0.3454 & --- \\
-mAP50 & 98.27 & 97.98 & \(\Delta=-0.29\) 点 \\
-\end{longtable}
-}
-
-\textbf{判定}：\(\mathrm{pass}_{map}=\textbf{True}\)（\(|\Delta\mathrm{mAP}|<1\)）；\(\mathrm{pass}_R=\mathrm{False}\)，verdict=NO-GO。注意判据方向：E0
-的 R 判据是\textbf{存在性门} \(R\ge1.5\)（§4.1.4）------即''INT8
-使虚警率恶化 1.5 倍以上''才判 GO。实测
-\(R=0.969\)，\textbf{未观测到恶化}，故判 NO-GO。
-
-Fig.9--10 给出 E0 的可视化证据。Fig.9 为 232 场景逐点散点：FP16 与 INT8
-的逐场景 \(P_{fa}\) 整体紧贴对角线（median \(R=1.0\)），逐场景阈值比
-\(\lambda_{INT8}/\lambda_{FP16}\) 中位
-\(0.887\)------量化未引入系统性虚警恶化，与池化 \(R=0.969\)、CI 含 1
-互相印证。Fig.10 为六个典型场景（密集编队 / 小目标群 / 多尺度混编 /
-大型舰船 / 单舰 / 典型中量）在逐场景 \(\lambda\)
-下的告警可视化：命中告警全部落在 GT 框内，虚警（红 ×）为个位数。
-
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.9 E0 逐场景散点（n=232，log-log）：(a) 逐场景 P\_fa，FP16 vs INT8，对角线为 R=1，median R=1.0；(b) 逐场景 λ，λ\_INT8/λ\_FP16 median=0.887。}]{sample_scatter.png}
-\caption*{Fig.9 E0 逐场景散点（n=232，log-log）：(a) 逐场景 P\_fa，FP16
-vs INT8，对角线为 R=1，median R=1.0；(b) 逐场景 λ，λ\_INT8/λ\_FP16
-median=0.887。}
+\includegraphics[width=1\linewidth,height=.43\textheight,keepaspectratio]{03_integer_gate.pdf}
+\caption{三尺度分数的整数判决。橙框标出同一图像块。上路将分数码与中位数码之差左移 16 位，下路将正分母码与目标阈值码相乘。仅当上路结果严格大于下路结果时保留该位置。}\label{fig:3}
 \end{figure}
 
-\begin{figure}
+图~\ref{fig:3} 中，同一块内的中位数码与分母码由各尺度共享，乘积 $T_Bq_\sigma$ 可在块内复用。由于阈值和差值均可能为负，计算前将操作数扩展为有符号 64 位整数，并检查移位结果与乘积的绝对值上限。若局部中心另有步长 $\Delta_\mu$，则左侧差值项可写为 $2^kq_s-bq_\mu$，其中 $b=\operatorname{round}(2^k\Delta_\mu/\Delta_s)$。此时还会引入系数 $b$ 的舍入误差。本文采用共享步长，因而 $b=2^k$。
+
+式~\eqref{eq:9} 消除了逐位置比较中的除法。由概率恢复对数几率、估计局部统计量和计算分位数仍各自需要计算。实验中同时保留按式~\eqref{eq:7} 解码的浮点比较与按式~\eqref{eq:9} 执行的整数比较，以便区分阈值重编码和输入量化的影响。
+
+\needspace{5\baselineskip}
+\subsection{阈值附近的分数扰动}
+
+式~\eqref{eq:8} 给出了门限移动的最大距离。要将这一距离换算为虚警率的变化，还需知道门限附近有多少背景响应。记同一背景位置在两套配置下的分数为 $Z_A,Z_B$，并令 $\delta=(h_A+h_B)/2$。对任意 $t\ge 0$，若分数变化不超过 $t$，且原分数与门限的距离大于 $t+\delta$，两次判决必然相同。因此，在给定标定结果的条件下，
+
+\begin{equation}\label{eq:10}
+\begin{aligned}
+&\big|\Pr(Z_B>\lambda_{\mathrm{tr}})-\Pr(Z_A>\lambda_A)\big|\\
+&\quad\leq \Pr(|Z_A-\lambda_A|\leq t+\delta)
+       +\Pr(|Z_B-Z_A|>t).
+\end{aligned}
+\end{equation}
+
+右侧两项可以在配对位置上分别计数。若固定目标端输出，仅比较 $\lambda_A$ 与 $\lambda_{\mathrm{tr}}$，改判只可能出现在两门限之间。对于有并列值的输出，阈值移动很小也可能使整组响应同时越阈。若量化时发生截断，饱和端点还会汇集多个原本不同的分数。因此实验同时检查端点占比、分数并列以及逐位置判决差异。
+
+局部标准化又引入了分母误差。设分数、局部中心与尺度的扰动依次为 $e_s,e_\mu,e_\sigma$。将扰动前后的式~\eqref{eq:1} 相减，当 $\sigma+e_\sigma>0$ 时有
+
+\begin{equation}\label{eq:11}
+\widehat z-z=\frac{e_s-e_\mu-z e_\sigma}{\sigma+e_\sigma}.
+\end{equation}
+
+在固定门限 $\lambda$ 下，改判要求 $s-\mu-\lambda\sigma$ 与加入扰动后的差值分处零点两侧，或其中一个恰为零。如果三项仅受未截断的最近整数舍入影响，则改判位置必满足
+
+\begin{equation}\label{eq:12}
+|z-\lambda|\leq
+\frac{\Delta_s+\Delta_\mu+|\lambda|\Delta_\sigma}{2\sigma}.
+\end{equation}
+
+这一条件由比较两边的差值直接得到，无须假设各项误差独立。若式~\eqref{eq:12} 右侧对所有位置都不超过 $d$，扰动后的越阈概率就介于原分数超过 $\lambda+d$ 与超过 $\lambda-d$ 的概率之间。在这段区间内，若原背景分布具有上界为 $L$ 的密度，则虚警率的绝对变化至多为 $Ld$。合成实验用参考尺度和门限处的核密度估计计算相应的局部近似值。点估计未必覆盖整个邻域的最大密度，实测分布含有离散点时，式~\eqref{eq:10} 仍可直接使用。
+
+在标准高斯背景下，若分母统一低估比例 $\epsilon$，固定正门限对应的越阈概率为 $1-\Phi((1-\epsilon)\lambda)$。取 $\lambda=\Phi^{-1}(0.999)$、$\epsilon=0.05$，该概率约为原来的 1.66 倍。实际量化中，舍入偏差有正有负，且各图像块的尺度不同。实验将固定方向的偏差与网格舍入分开考察，借此判断局部尺度误差能在多大程度上解释观测到的虚警率变化。
+
+\FloatBarrier\needspace{5\baselineskip}
+\section{实验与分析}
+
+\FloatBarrier\needspace{5\baselineskip}
+\subsection{板端推理与背景样本划分}
+
+在 SSDD \cite{r1} 上训练单类别 YOLO11n \cite{r7}，将编号末位为 1 或 9 的 232 幅图像留作测试，共有 546 个舰船标注框。其余图像中，835 幅用于训练，93 幅用于验证。模型以预训练权重初始化，批量大小为 8，训练 100 轮，随机种子为 0。随后固定检测器权重，按对比度将训练图像等分为低、中、高三组。从三组分别抽取 86、85、85 幅图像组成混合校准集，另从低、高两组各抽取 256 幅图像，分别用于 INT8-A 与 INT8-B 的量化校准。
+
+板端实验在搭载昇腾 310B 的 Atlas 200I DK A2 上完成 \cite{r17}。我们使用 ModelSlim 对静态 ONNX 模型进行训练后量化 \cite{r16}，记录含三个分类头在内的 88 个量化节点的尺度参数，再用 ATC 将模型编译为板端离线模型 \cite{r18}。FP16 和三种 INT8 配置均在 CANN 7.0.RC1 环境中通过 ACL 逐图推理。输入图像归一化并补边至 $640\times640$ 像素，保留原始尺寸、缩放比例和补边偏移。板端返回的 8\,400 个前景概率均保存为 32 位浮点数，供离线标定和判决复核使用。模型计时在预热 10 次后连续测量 200 次，主机对照采用 x86 平台的 ONNX Runtime。
+
+以图~\ref{fig:4} 中的图像 000059 为例，阈值迁移实验先去除补边区，在输入坐标系中将标注框沿四边各外扩 8 像素，再排除中心落入扩展框的格点。剩余格点按 $64\times64$ 像素分块，同一块内三个尺度的格点共同分配。设置随机种子为 0，逐图打乱有效块，取一半标定，另一半测量。若有效块数为奇数，则舍去排列中的最后一块。图像边界与目标保护区会截去部分格点，因此两组块数相等，标定和测量位置分别为 671\,825 和 628\,745 个。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.10 典型场景检测可视化（INT8 OM，逐场景 λ，α=10\^{}-3，letterbox 640）：框=GT，点=命中告警，红×=虚警。(a) 001111 密集编队 24 艘；(b) 001149 小目标群 17 艘；(c) 001091 多尺度混编 13 艘；(d) 000031 大型舰船 2 艘；(e) 001119 单舰；(f) 000059 典型 5 艘。}]{sample_det_mosaic.png}
-\caption*{Fig.10 典型场景检测可视化（INT8 OM，逐场景
-λ，α=10\^{}-3，letterbox 640）：框=GT，点=命中告警，红×=虚警。(a) 001111
-密集编队 24 艘；(b) 001149 小目标群 17 艘；(c) 001091 多尺度混编 13
-艘；(d) 000031 大型舰船 2 艘；(e) 001119 单舰；(f) 000059 典型 5 艘。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_omega.png}
+\caption{图像 000059 的空间分块。红色为保护区，灰色与蓝色分别表示标定块和测量块。}\label{fig:4}
 \end{figure}
 
-\textbf{解读（阴性结果，如实报告）}： - \textbf{E0
-对该模型是阴性的}：量化后 \(P_{fa}\) 不升反微降（\(R=0.969\)，CI 含
-1），``同模型 FP16→INT8
-静默失效''在本基线上\textbf{不存在}。本文不夸大存在性，明确放弃''v3
-展示失效''的叙事。 - \textbf{mAP 与 \(P_{fa}\)
-解耦的结构事实仍成立}：mAP 仅动 0.29 点而尾部由 \(99.9\%\) 分位决定（式
-3.10），这是 mAP 的固有盲区，与是否存在失效无关。 - \textbf{存在性证据由
-E5
-承担}：真正使契约崩溃的不是''量化本身''，而是''\textbf{量化配置改变后仍复用旧阈值}''------E5
-设置2 的不换算对照漂移
-300×（\(P_{fa}=0.355\)），这才是静默失效的硬证据。E0
-的价值是把问题精确定义为''\textbf{配置变化下的阈值失效}''而非''量化失效''，由此引出搬运主张（C1）。
+本文以 $\alpha=10^{-3}$ 为主要工作点，并在 $10^{-4}$ 等更低的虚警水平下考察尾部估计的稳定性。实测虚警率与名义值的距离用 $D_{\mathrm{fa}}=\lvert\log_{10}(\widehat P_{\mathrm{fa}}/\alpha)\rvert$ 表示。比较两种判决时，以整幅图像为单位配对重采样，由第 2.5 和 97.5 百分位给出 95\% 置信区间。若原始标注框内至少有一个格点中心越阈，则记为命中。SSDD 中有两个标注框不含任何格点中心，仍保留在命中率的分母中。检测器的平均精度另在解码和非极大值抑制后按检测框计算，因而还取决于定位质量。
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
+为考察标定方法在另一数据集上的表现，我们在 HRSID \cite{r2} 的 $800\times800$ 像素切片上独立训练模型。训练集和验证集分别包含 3\,922 和 561 幅图像，从测试集中去除一幅与训练样本重复的切片后，剩余 1\,120 幅图像和 3\,577 个标注框。该组实验采用主机端 FP32 和 INT8 输出。
 
-\subsection{{[}E1{]} Prop.2 误差界数值验证（Fig.4 / Table
-2）}\label{e1-prop.2-ux8befux5deeux754cux6570ux503cux9a8cux8bc1fig.4-table-2}
+\FloatBarrier\needspace{5\baselineskip}
+\subsection{推理精度与背景分数的尾部变化}
 
-\textbf{目的}：证明闭式界 \(|P_{fa}(\hat z)-P_{fa}(z)|\le L\cdot\delta\)
-非空话------实测漂移恒落在界内。
-\textbf{协议}：\(n=10^6\)，\(\alpha=10^{-3}\)，linear 模式，扫
-\(\varepsilon_\sigma\in\{0,0.01,0.02,0.05,0.1,0.2\}\)，对照实测
-\(\Delta\ln P_{fa}\) 与 Prop.2 上界。
+先在同一组测量位置上比较 FP16 与混合校准 INT8。每幅图像分别用两个模型的原始概率标定阈值，再计算各自的虚警率。表~\ref{tab:1} 对图像等权求均值，以两列均值之比定义 $R$，用 1\,000 次图像级配对自举估计置信区间。由于 FP16 和 INT8 分别有 59 和 52 幅图像未观察到背景越阈，逐图对数偏差仅在虚警率为正的图像上求均值。
 
-\textbf{Table 2　E1 解析界验证（gauss 分布）}
+\begin{table}[!htbp]\centering\small
+\caption{SSDD 上各自标定后的虚警率与检测精度}\label{tab:1}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrr@{}}\toprule
+指标 & FP16 & INT8 & 精度间比较\\\midrule
+逐图虚警率均值 & $1.9366\times10^{-3}$ & $1.9860\times10^{-3}$ & $R=1.0255$\\
+$R$ 的 95\% 置信区间 & — & — & $[0.9514,1.1027]$\\
+有限逐图对数偏差均值 & 0.3810 & 0.3838 & —\\
+$\mathrm{mAP}_{50}$（\%） & 98.27 & 97.98 & 下降 0.29 个百分点\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-\(\varepsilon_\sigma\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-实测 \(\Delta\ln P_{fa}\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-Prop.2 上界 \(L\delta\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-bound\_holds
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(|\Delta P_{fa}|\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(\Delta\)AUROC
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-0 & 0.00474 & \(1.394{\times}10^{-4}\) & ✓ & \(7.6{\times}10^{-6}\) &
-\(-4.9{\times}10^{-6}\) \\
-0.01 & 0.00388 & \(2.473{\times}10^{-4}\) & ✓ & \(8.4{\times}10^{-6}\) &
-\(-6.1{\times}10^{-6}\) \\
-0.02 & 0.01478 & \(3.551{\times}10^{-4}\) & ✓ & \(1.5{\times}10^{-5}\) &
-\(-1.3{\times}10^{-5}\) \\
-0.05 & 0.05224 & \(6.785{\times}10^{-4}\) & ✓ & \(5.5{\times}10^{-5}\) &
-\(-6.1{\times}10^{-5}\) \\
-0.1 & 0.26410 & \(1.218{\times}10^{-3}\) & ✓ & \(3.0{\times}10^{-4}\) &
-\(-2.6{\times}10^{-4}\) \\
-0.2 & 0.86708 & \(2.296{\times}10^{-3}\) & ✓ & \(1.4{\times}10^{-3}\) &
-\(-1.2{\times}10^{-3}\) \\
-\end{longtable}
-}
+两种精度下的虚警率均值接近，$R$ 的置信区间包含 1。与此同时，两列均值都接近名义值的两倍。这个差别在图~\ref{fig:5} 的两幅散点图中表现得更清楚。逐图虚警率之比的中位数为 1.00，而 INT8 与 FP16 的阈值之比中位数约为 0.86。各自标定可以改变阈值以适应分布变化，因此相近的虚警率并不意味着原有整数阈值可以直接沿用。
 
-\begin{quote}
-注：\(\varepsilon_\sigma=0\) 行的实测漂移 0.00474 为 Monte Carlo
-噪声底（\(n=10^{6}\)、\(\alpha=10^{-3}\) 下 \(P_{fa}\)
-估计的抽样涨落量级 \(\sim\sqrt{\alpha/n}/\alpha\approx0.03\)），故 0 与
-0.01 两行的次序不构成单调性反例；自 0.02 档起漂移随
-\(\varepsilon_\sigma\) 单调上升。
-单位口径（S1）：本表前两列量纲不同------\(\Delta\ln P_{fa}\)
-为对数量纲，\(L\delta\) 为线性 \(P_{fa}\)
-量纲，二者\textbf{不直接可比}；bound\_holds
-的正式检验在线性域进行：\(|\Delta P_{fa}|\le L\delta\)（表中
-\(|\Delta P_{fa}|\) 列，6/6 成立）。对数域等价检验为
-\(\Delta\ln P_{fa}\lesssim L\delta/P_{fa}\approx L\delta/\alpha\)（如
-\(\varepsilon_\sigma=0.2\) 档：\(0.867\) vs \(2.296\)，成立；若误以
-\(\Delta\ln P_{fa}\) 直接与 \(L\delta\) 比大小，\(\varepsilon_\sigma=0\)
-噪声底行会误判为违约）。
-\end{quote}
-
-\textbf{判定}：\textbf{全部 6 档 bound\_holds = True}（t3 重尾分布 6
-档同全 True）。
-
-\textbf{解读}：实测漂移始终落在 Prop.2 界内 →
-\textbf{解析界可信}，是本文区别于''工程调参''的关键。同时
-\(\Delta\)AUROC \(<0.2\) 点（mAP 代理）与 \(P_{fa}\) 漂移并存，再次印证
-mAP 的盲区。一阶近似 \(z^2\varepsilon_\sigma\) 在
-\(\varepsilon_\sigma\le10\%\) 时为实测漂移的 2.2--24
-倍（保守上界，量级吻合），可安全用于快速预估。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{{[}E2{]} 饱和审计（板级独有 / Fig.3 / Fig.11--13 / Table
-3）}\label{e2-ux9971ux548cux5ba1ux8ba1ux677fux7ea7ux72ecux6709-fig.3-fig.1113-table-3}
-
-\textbf{目的}：把''饱和 → 排序塌陷 → 分位数失效''机制做成可观测量。
-\textbf{协议}：300 合成场景，3 对比度档（×1/×2/×3），测逐层饱和率与
-\(R\)。
-
-\textbf{Table 3　E2 饱和审计}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-对比度
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-score 层 \(\mathrm{sat}_l\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-Neck p3/p4/p5 \(\mathrm{sat}_l\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(R\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-单调性
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-×1 & 0 & 0 / 0 / 0 & \(\infty\) & --- \\
-×2 & 0 & \(4.9{\times}10^{-8}\) / 0 / 0 & \(\infty\) & --- \\
-×3 & 0 & 0 / 0 / 0 & \(\infty\) & --- \\
-\end{longtable}
-}
-
-\begin{quote}
-注：合成场景下 FP32 参照 \(P_{fa}=0\) 而 INT8 侧有个位数虚警，\(R\)
-因除零记为 \(\infty\)；本表的观测量是饱和率而非 \(R\) 本身。
-\end{quote}
-
-\textbf{判定}：\textbf{WEAK}。score 层 \(\mathrm{sat}_l\) 恒为 0（int32
-累加器网格，sigmoid 前无 int8 重量化，见
-§4.4.1）；板上饱和率不随对比度档单调上升（Spearman \(n=3\)
-不足，pass=False）。
-
-Fig.11--12 给出压测集（stress\_v2，三档
-\(c_1/c_2/c_3\)）上分数行为的直观图示。Fig.11 为分档池化的杂波分数
-CCDF（log-log）：\(P_{fa}=10^{-3}\)
-对应的阈值落在尾部极深处，尾部形状（斜率）决定阈值附近的 \(P_{fa}\)
-敏感度------这是 §3 中''\(P_{fa}\) 由 99.9\% 分位决定、mAP
-不可见''论断的分布学图示。Fig.12 为六个压测场景（三档 × 各 2
-场景）的分数场热图叠加：海面杂波分数被压制在低值区、强目标呈局部高对比峰，分数场整体远离饱和上限，与
-Table 3 的零饱和率一致。
-
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.11 分档池化的杂波分数条件超出概率 CCDF（压测集三档 c1/c2/c3，log-log）：α=10\^{}-3 的阈值位于分布尾部深处，阈值微移对应 P\_fa 量级变化。}]{sample_ccdf.png}
-\caption*{Fig.11 分档池化的杂波分数条件超出概率 CCDF（压测集三档
-c1/c2/c3，log-log）：α=10\^{}-3 的阈值位于分布尾部深处，阈值微移对应
-P\_fa 量级变化。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_scatter.png}
+\caption{232 幅图像上 FP16 和 INT8 的逐图虚警率及概率阈值。虚线表示两者相等。}\label{fig:5}
 \end{figure}
 
-\begin{figure}
+越阈位置的数量还受目标周围响应范围的影响。以 INT8-A 的输出为例（图~\ref{fig:6}），图像 001111 有 24 个标注框和 84 个越阈位置，001149 仅有 17 个标注框，却有 164 个越阈位置，其中 14 个落在保护区外。这里统计了整幅有效图像内的响应，表~\ref{tab:1} 的虚警率则只在背景测量块上计算。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.12 压测场景分数场热图（三档 × 2 场景，head 1，幂律色标 γ=0.3 叠加于原图）：海面杂波低分数、强目标高对比，分数场远离饱和。}]{sample_heat_mosaic.png}
-\caption*{Fig.12 压测场景分数场热图（三档 × 2 场景，head 1，幂律色标
-γ=0.3 叠加于原图）：海面杂波低分数、强目标高对比，分数场远离饱和。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_det_mosaic.png}
+\caption{INT8-A 在六幅 SSDD 图像上的逐图判决。矩形表示标注框，红叉表示保护区外的告警。}\label{fig:6}
 \end{figure}
 
-\paragraph{重要阴性发现（如实报告）}\label{ux91cdux8981ux9634ux6027ux53d1ux73b0ux5982ux5b9eux62a5ux544a}
+为考察尾部对分母量化的敏感性，构造 $s=\mu+\sigma Z$，其中 $Z$ 服从标准高斯分布或标准化至单位方差的三自由度 Student $t$ 分布。每 64 个位置共享一个对数正态尺度因子，另加逐位置的乘性扰动。每次生成 $10^6$ 个位置，随机分成等量的标定集和测量集。固定浮点标定阈值和分子两项的量化步长，改变标称相对半步长 $\varepsilon_\sigma=\Delta_\sigma/(2\operatorname{med}\sigma)$。各档独立重复五次。
 
-数值取证（ORT 仿真 + scale json 交叉验证）确认：cv3 终卷积输出是
-\textbf{int32 累加器网格}，量化值落在编译期 \(\Delta\) 格点上（232
-张全量 \(\mathrm{resid}\le0.005\)），\textbf{sigmoid 前没有 int8
-重量化}。故''分数场 \(\pm127\)
-饱和''假设作废------判决分数在整数格点上且\textbf{永不截断}，这反而\textbf{加强了整数域判决契约的叙事}（\(P_{fa}\)
-不会被饱和破坏）。饱和的真实位置是 Neck int8 特征层，但本模型 range
-校准已足够保守，未随档上升。Fig.13 直观呈现这一取证：(a)
-杂波单元的整数码直方图------码值离散分布、无一触及 \(\pm2^{31}\)
-边界；(b) 整数码经逐头 \(\Delta_S\) 线性映射到 logit 域再经 sigmoid
-得到分数 \(s(u)\)，映射是确定性纯函数------这正是 §4.7
-阈值搬运（整数格点间纯函数映射）得以定义的物理基础。
+记 $\Delta\ln P_{\mathrm{fa}}$ 为量化前后虚警率之比的自然对数，$\Delta P_{\mathrm{fa}}$ 为两者的线性差。以标定分数在阈值处的核密度估计 $\widehat f(\lambda)$ 近似局部斜率，取 $\delta=(\Delta_s+\Delta_\mu+\lambda\Delta_\sigma)/(2\operatorname{med}\sigma)$。表~\ref{tab:2} 中的 $\widehat f(\lambda)\delta$ 给出与线性差同量纲的局部近似值。另将标准高斯样本平移四个标准差构造目标响应，用受试者工作特征曲线下面积（AUROC）观察整体排序的变化。
 
-\begin{figure}
+\begin{table}[!htbp]\centering\small
+\caption{高斯背景下固定浮点阈值时的虚警率与排序变化}\label{tab:2}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrr@{}}\toprule
+$\varepsilon_\sigma$ & $\Delta\ln P_{\mathrm{fa}}$ & $\widehat f(\lambda)\delta$ & $\lvert\Delta P_{\mathrm{fa}}\rvert$ & $\Delta$AUROC\\\midrule
+0 & 0.00474 & $1.394\times10^{-4}$ & $7.6\times10^{-6}$ & $-4.9\times10^{-6}$\\
+0.01 & 0.00388 & $2.473\times10^{-4}$ & $8.4\times10^{-6}$ & $-6.1\times10^{-6}$\\
+0.02 & 0.01478 & $3.551\times10^{-4}$ & $1.5\times10^{-5}$ & $-1.3\times10^{-5}$\\
+0.05 & 0.05224 & $6.785\times10^{-4}$ & $5.5\times10^{-5}$ & $-6.1\times10^{-5}$\\
+0.10 & 0.26410 & $1.218\times10^{-3}$ & $3.0\times10^{-4}$ & $-2.6\times10^{-4}$\\
+0.20 & 0.86708 & $2.296\times10^{-3}$ & $1.4\times10^{-3}$ & $-1.2\times10^{-3}$\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+当 $\varepsilon_\sigma=0$ 时，分子仍有舍入误差。随着分母半步长由 0.05 增至 0.20，高斯背景的平均虚警率比从 1.054 增至 2.381，AUROC 的绝对变化最大约为 0.0012。在相同的两个工作点，重尾背景的平均虚警率比分别为 1.010 和 1.250。两种分布的六个工作点中，平均绝对差均低于对应的局部近似值。该估计使用阈值处的单点密度和尺度中位数，未覆盖所有位置的局部变化，因此只能用于比较本组实验的误差量级。
+
+\FloatBarrier\needspace{5\baselineskip}
+\subsection{饱和、跨实现差异与分母量化}
+
+若分数变化主要源于饱和，激活幅值较大的场景应当出现更多触及编码边界的响应。为考察这一关系，在 SSDD 的 1\,067 幅训练和测试图像上测量浮点模型特征层 P5 的激活峰值，按峰值排序，从低端、中间和高端各取 100 幅原图进行板端测试。三档按自然激活值选取，未对输入图像施加额外增益。该批样本用于分析数值范围，部分图像参与过训练。
+
+\begin{table}[!htbp]\centering\small
+\caption{不同激活水平下的分数与特征层饱和率}\label{tab:3}
+\setlength{\tabcolsep}{3.8pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrrrr@{}}\toprule
+P5 峰值分组 & 分数码饱和率 & P3 & P4 & P5 & 比值均值 & 仅 INT8 有虚警的图数\\\midrule
+低（$c_1$） & 0 & 0 & 0 & 0 & $\infty$ & 6\\
+中（$c_2$） & 0 & $4.9\times10^{-8}$ & 0 & 0 & $\infty$ & 7\\
+高（$c_3$） & 0 & 0 & 0 & 0 & $\infty$ & 4\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+三组图像的分数码均未饱和，特征融合层也只有中间组的 P3 分支出现了少量饱和响应（表~\ref{tab:3}）。三组均有个别图像在 FP16 下未出现虚警而在 INT8 下出现虚警，逐图求比再取均值会得到无穷大。先在组内分别求两种精度的虚警率均值再相除，低、中、高三组依次为 0.988、0.925 和 0.923。结果没有显示激活峰值增大伴随更高的饱和率。
+
+为比较门限附近的响应密度，我们在三组图像中分别汇集 581\,320、588\,660 和 570\,820 个有效背景位置，估计分数的超越概率（图~\ref{fig:7}）。曲线在虚线附近的下降速度反映门限微调对背景越阈数的影响。图~\ref{fig:8} 的六幅图像呈现了这些分数在空间上的分布，较强的响应往往集中在局部。图例中的 $c_1$、$c_2$、$c_3$ 均指 P5 峰值分组，不能据此推断实际海况。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.13 判决分数的整数码域结构：(a) 杂波单元整数码 s\_q（int32）直方图，码值离散、不触及边界；(b) 确定性 int→float 映射 s\_q·Δ\_S → s(u)，量化值全部落在编译期 Δ 格点上（resid≤0.005）。}]{sample_intcode.png}
-\caption*{Fig.13 判决分数的整数码域结构：(a) 杂波单元整数码
-s\_q（int32）直方图，码值离散、不触及边界；(b) 确定性 int→float 映射
-s\_q·Δ\_S → s(u)，量化值全部落在编译期 Δ 格点上（resid≤0.005）。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_ccdf.png}
+\caption{三组背景分数的经验超越概率曲线。竖虚线标出各组的 0.999 分位数。}\label{fig:7}
 \end{figure}
 
-\textbf{处理}：E2 不作为主张；E9 item7 据此降权。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{{[}E3{]} 三实现判决差异与 bit-exact 复现（Fig.7 / Table
-4）}\label{e3-ux4e09ux5b9eux73b0ux5224ux51b3ux5deeux5f02ux4e0e-bit-exact-ux590dux73b0fig.7-table-4}
-
-\textbf{目的}：把 A1（同设备可复现）与
-A2（跨实现不一致）从假设变成实测。 \textbf{协议}：同 232 图，板级 INT8
-OM 重复运行 vs ORT INT8（x86），逐位置判决比对；\(\Omega\)
-取全图网格（无 GT 排除，对三实现对称，R/disagree 为相对量不受影响）。
-
-\textbf{Table 4　E3 三实现判决一致性}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-实现
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-bit-exact 率
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-判决不一致率
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(R\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-A1
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-INT8 .om（板上） & \textbf{1.0000} & \(5.809{\times}10^{-4}\) & 1.00086
-& \textbf{成立} \\
-ORT INT8（x86） & --- & \(5.855{\times}10^{-4}\) & 1.00259 & --- \\
-FP32 ONNX（x86） & --- & 参照系 & 1.0 & --- \\
-\end{longtable}
-}
-
-\textbf{判定}：\textbf{A1 成立}（bit\_exact\_rate = 1.0，同一
-\texttt{.om} 重复运行逐 bit 一致）。
-
-\textbf{解读}：整数算术确定性是''热稳态不影响
-\(P_{fa}\)``（E6）与''搬运规则可定义''（E5）的地基。板级与 ORT
-的微小判决差异（\(\sim10^{-3}\)）印证了
-A2------跨实现不一致存在但被界住，这正是需要 Prop.2 与搬运的原因。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{\texorpdfstring{{[}E4{]} \(\sigma\) 量化粒度消融：验证 P1
-预言（Table
-5）}{{[}E4{]} \textbackslash sigma 量化粒度消融：验证 P1 预言（Table 5）}}\label{e4-sigma-ux91cfux5316ux7c92ux5ea6ux6d88ux878dux9a8cux8bc1-p1-ux9884ux8a00table-5}
-
-\textbf{目的}：验证 P1（对数域 + 逐通道 \(\sigma\) 应使
-\(\Delta\ln P_{fa}\) 降 \(\ge5\times\)），并测 \(\Delta\ln P_{fa}\) 对
-\(\varepsilon_\sigma\) 的标度。 \textbf{协议}：\(n=10^6\)，对照 4
-配置，\(\varepsilon_\sigma\in\{0.02,0.05,0.1\}\)。
-
-\textbf{Table 5　E4 \(\sigma\) 量化粒度（gauss）}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-配置
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(\Delta\ln P_{fa}\) 标度指数 \(\Delta\ln\sim\varepsilon^p\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-说明
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-linear\_tensor（默认） & \textbf{1.955} & \(\approx 2\)，与式 (3.19)
-一致 \\
-log\_tensor & 2.037 & \(\approx 2\) \\
-channel\_linear & 2.033 & \(\approx 2\) \\
-channel\_log & 2.037 & \(\approx 2\) \\
-\textbf{fp16（对照）} &
-\(\mathbf{\approx 0}\)（\(-1.2{\times}10^{-15}\)） &
-无量化误差，互为印证 \\
-\end{longtable}
-}
-
-\textbf{P1 判据（\(\ge5\times\) 下降）}：
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-\(\varepsilon_\sigma\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(\Delta\ln\)（linear\_tensor）
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(\Delta\ln\)（best=log\_tensor）
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-drop\_factor
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-P1
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-0.02 & \(-3.2{\times}10^{-4}\) & \(4.8{\times}10^{-3}\) & 0.067 & ✗ \\
-0.05 & 0.0603 & 0.0355 & 1.70 & ✗ \\
-0.1 & 0.2339 & 0.1268 & 1.85 & ✗ \\
-\end{longtable}
-}
-
-\textbf{判定}：\textbf{P1 不成立}（drop\_factor \(<5\)）。
-
-\textbf{解读（审计负结果，如实报告）}： - \textbf{标度律成立}：gauss 下
-\(\Delta\ln P_{fa}\sim\varepsilon^{1.96}\approx\varepsilon^2\)，与
-Prop.2 的''\(\sigma\) 项二次主导''一致；fp16 对照指数
-\(\approx0\)（无量化误差），互为印证。这是 Prop.2 的强支撑。t3
-重尾下各量化配置指数为 1.02--1.54（底稿数据），\(\sigma\)
-项主导性减弱，见 §5.2 L3。 - \textbf{P1 的 5×
-改进判据不成立}：对数域/逐通道只带来 \(\le1.85\times\)
-改进。说明本量级下 \(\sigma\) 粒度改进空间有限，\textbf{Prop.2
-的''\(\sigma\) 项主导''论断需修正}------理论贡献相应降级为''经验界 +
-标度律''，本文如实陈述。
-
-\begin{quote}
-\textbf{拟合口径注（M2）}：Table 5 指数按两种口径复算（产物
-\texttt{code/results/e6\_e4\_supp/e6\_e4\_supp\_summary.json}）：(i)
-信息点口径------剔除 \(|\Delta\ln|\le\) fp16 噪声底 0.004877 的点；(ii)
-\(|\Delta\ln|\) 全 3 点 log-log
-口径（对数域增量取绝对值，消除近零点符号翻转）。log\_tensor /
-channel\_linear / channel\_log 在两口径下分别为 1.838 / 2.033 / 1.838 与
-\textbf{2.037 / 2.033 / 2.037}（后者 \(R^2\approx0.998\)），``指数
-\(\approx2\)''对拟合口径稳健；惟 linear\_tensor 的全 3 点
-\(|\Delta\ln|\) 拟合为
-4.18（\(R^2=0.940\)）------\(\varepsilon_\sigma=0.02\) 档
-\(\Delta\ln=-3.2{\times}10^{-4}\) 近零点的符号翻转使其 \(|\Delta\ln|\)
-被噪声主导，故 Table 5 取其信息点口径 1.955（2 点）并如实标注。
-\end{quote}
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{{[}E5{]} 免数据阈值搬运（核心创新 C1 / Fig.14--23 / Table
-6）}\label{e5-ux514dux6570ux636eux9608ux503cux642cux8fd0ux6838ux5fc3ux521bux65b0-c1-fig.1423-table-6}
-
-\textbf{目的}：证明 \(\lambda_{int}\) 的换算规则（式
-3.26）能让旧标定在新量化配置上仍守约，\textbf{零数据}。这是本文\textbf{最强创新证据}。
-\textbf{协议}：三列对照------搬运 / 重标定上界 /
-不换算。\(n_{\mathrm{meas}}=949703\)，\(\alpha=10^{-3}\)。
-
-\subsubsection{\texorpdfstring{量化步长 \(\Delta_s\)（式 3.28
-聚合）}{量化步长 \textbackslash Delta\_s（式 3.28 聚合）}}\label{ux91cfux5316ux6b65ux957f-delta_sux5f0f-3.28-ux805aux5408}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 10\tabcolsep) * \real{0.1667}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-配置
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-cv3.0.2
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-cv3.1.2
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-cv3.2.2
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\textbf{\(\Delta_s\)}
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(\Delta_\sigma\)
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-FP16 旧 & --- & --- & --- & 0.0078125 & 0.0078125 \\
-INT8 新（设置2） & --- & --- & --- & \(7.7622{\times}10^{-4}\) &
-0.0078125 \\
-calmA（设置1 旧） & \(7.5875{\times}10^{-4}\) &
-\(1.3381{\times}10^{-3}\) & \(4.3823{\times}10^{-4}\) &
-\(8.2353{\times}10^{-4}\) & 0.0078125 \\
-roughB（设置1 新） & \(6.7504{\times}10^{-4}\) &
-\(1.2221{\times}10^{-3}\) & \(3.9944{\times}10^{-4}\) &
-\(7.3719{\times}10^{-4}\) & 0.0078125 \\
-\end{longtable}
-}
-
-\subsubsection{设置 1：同设备换校准集 A→B（232
-图，板级实测）------实现正确性检查}\label{ux8bbeux7f6e-1ux540cux8bbeux5907ux6362ux6821ux51c6ux96c6-ab232-ux56feux677fux7ea7ux5b9eux6d4bux5b9eux73b0ux6b63ux786eux6027ux68c0ux67e5}
-
-\begin{quote}
-\textbf{定位声明（如实降级）}：设置 1 中 \(\Delta_s\) 从
-\(8.235{\times}10^{-4}\) 变到 \(7.372{\times}10^{-4}\)，\textbf{仅变化
-11.7\%}，且 \(\Delta_\sigma\) 不变（退化形式 (3.26a) 中比值为 1）。此时
-\(\lambda_{int}\) 仅变化 11.7\%，在 \(2^{20}\)
-移位整数网格上取整误差可忽略------搬运 PASS
-接近算术恒等，属\textbf{实现正确性检查}而非独立证据。no\_convert 仅差 3
-倍也印证了这一点（scale 变化小，不搬运也崩得不狠）。真正的搬运证据是设置
-2。
-\end{quote}
-
-\textbf{Table 6a　E5 设置1（A→B 换校准集）}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-列
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(P_{fa}\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-漂移 \(|\log_{10}(P_{fa}/\alpha)|\)
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-\textbf{搬运（transport）} & \(\mathbf{1.2920{\times}10^{-3}}\) &
-\textbf{0.1113} \\
-重标定上界（recal） & \(1.3636{\times}10^{-3}\) & 0.1347 \\
-不换算（no\_convert） & \(3.8180{\times}10^{-3}\) & 0.5818 \\
-\end{longtable}
-}
-
-\begin{itemize}
-\tightlist
-\item
-  \textbf{验收}：\(0.1113\le1.5\times0.1347=0.2020\) →
-  \textbf{PASS}；且远优于不换算（\(3.82{\times}10^{-3}\)，约 3 倍差）。
-\item
-  板上 mAP：calmA 0.9793 / roughB 0.9820（量化无显著精度损失）。
-\end{itemize}
-
-Fig.14--15 给出设置 1 的逐场景微观图示（红 × = 虚警告警，点 =
-命中告警，框 = GT）。Fig.14 取''不换算/搬运虚警倍数最大''的场景
-001091：三列对照下同一场景的告警图------(a) 搬运
-\(\lambda_{int}\)（\(2214302\to2473637\)）后虚警 1 个；(b)
-旧阈值直接复用则虚警放大至 18 个；(c) B 上重标定（oracle）为 5
-个。Fig.15 补充第二场景 000579（\(\lambda_{int}\)
-\(2075115\to2318149\)；搬运 1 / 不换算 17 / 重标定
-2）------不换算列的告警数比搬运列高一个量级，搬运列与 oracle 同量级。
-
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.14 阈值搬运单场景三列对照（E5 设置1，场景 001091）：(a) 搬运 λ\_int 2214302→2473637，1 个虚警；(b) 旧阈值复用，18 个虚警；(c) B 上重标定（oracle），5 个虚警。框=GT，点=命中，红×=虚警。}]{sample_transport.png}
-\caption*{Fig.14 阈值搬运单场景三列对照（E5 设置1，场景 001091）：(a)
-搬运 λ\_int 2214302→2473637，1 个虚警；(b) 旧阈值复用，18 个虚警；(c) B
-上重标定（oracle），5 个虚警。框=GT，点=命中，红×=虚警。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_heat_mosaic.png}
+\caption{三个激活峰值组的检测头响应。各组选两幅图像，以幂律色标显示局部峰值。}\label{fig:8}
 \end{figure}
 
-\begin{figure}
+图~\ref{fig:9} 将各头卷积输出按相应步长重构为整数码，再将整数码映回对数几率和前景概率。整数码绝对值可达数万，已经超出有符号 8 位整数的取值范围。这里用 32 位整数表示重构的累加结果，因而不能用 $\pm127$ 判断该处是否饱和。未观察到分数码触及边界，也不能排除更早的量化层对分数排序产生影响。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.15 阈值搬运多场景拼图（E5 设置1）：场景 001091（λ\_int 2214302→2473637）与 000579（λ\_int 2075115→2318149），搬运/不换算/重标定三列告警对照，不换算列虚警数放大约一个量级。}]{sample_transport_mosaic.png}
-\caption*{Fig.15 阈值搬运多场景拼图（E5 设置1）：场景 001091（λ\_int
-2214302→2473637）与 000579（λ\_int
-2075115→2318149），搬运/不换算/重标定三列告警对照，不换算列虚警数放大约一个量级。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_intcode.png}
+\caption{分类头输出的重构整数码分布及其与对数几率、前景概率的对应关系。}\label{fig:9}
 \end{figure}
 
-\subsubsection{设置 2：FP16→INT8（232
-图，实测）------核心搬运证据}\label{ux8bbeux7f6e-2fp16int8232-ux56feux5b9eux6d4bux6838ux5fc3ux642cux8fd0ux8bc1ux636e}
+为区分同一模型的重复性和不同实现的判决差异，在板端对固定图像 000001 分别重复运行 FP16 与 INT8 模型 1\,000 次。两个模型的每次输出均与各自的首次输出逐位一致。跨实现比较另用 232 幅测试图像，逐图从板端 FP16 参照分数标定一个阈值，分别应用于板端和主机端的 INT8 输出。表~\ref{tab:4} 按整图~\ref{fig:8}\,400 个位置计算判决差异，未排除目标或补边。
 
-\begin{quote}
-\textbf{\(\Delta_s\) 变化 10 倍}：\(\Delta_s^{old}=0.0078125\)（FP16
-主体段 ulp \(2^{-7}\)，见 §3.6.1）→
-\(\Delta_s^{new}=7.7622{\times}10^{-4}\)。这是真实的配置大跨度变化，搬运的必要性与正确性在此接受检验。
-\end{quote}
+\begin{table}[!htbp]\centering\small
+\caption{同一板端模型的重复性与不同实现相对 FP16 的判决差异}\label{tab:4}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrr@{}}\toprule
+实现 & 重复一致率 & 不一致位置数 & 判决不一致率 & 自标定越阈率比\\\midrule
+板端 INT8 & 1.0000 & 1\,132 & $5.809\times10^{-4}$ & 1.00086\\
+主机 INT8 & — & 1\,141 & $5.855\times10^{-4}$ & 1.00259\\
+板端 FP16 & 1.0000 & 0 & 0 & 1.00000\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
 
-\textbf{Table 6b　E5 设置2（FP16→INT8）}
+在 1\,948\,800 个位置上，两种 INT8 实现分别与参照模型相差 1\,132 和 1\,141 次判决。表~\ref{tab:4} 末列另在各自的统计样本上取分位数并计算越阈比例，逐图除以参照比例后求均值。同一批分数既求分位数又计数，越阈比例自然接近。即使入选位置的总数相近，入选集合仍可能不同。
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}lll@{}}
-\toprule\noalign{}
-列 & \(P_{fa}\) & 漂移 \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-\textbf{搬运} & \(\mathbf{1.1130{\times}10^{-3}}\) & \textbf{0.0465} \\
-重标定上界 & \(1.2414{\times}10^{-3}\) & 0.0939 \\
-不换算 & \(3.5507{\times}10^{-1}\) & 2.5503 \\
-\end{longtable}
-}
+在合成高斯背景上再比较分母的编码方式。标定与测量各用 $10^6$ 个独立生成的位置，标称半步长取 0.02、0.05 和 0.10，每档重复三次。全局线性编码共用同一步长，分块线性编码按局部尺度选择步长。对数编码则先将尺度变换到对数域。表~\ref{tab:5} 对 $\lvert\Delta\ln P_{\mathrm{fa}}\rvert$ 与 $\varepsilon_\sigma$ 取对数后拟合斜率，同时列出仅保留绝对变化大于 FP16 参照值 0.004877 时的结果。
 
-\begin{itemize}
-\tightlist
-\item
-  \textbf{验收}：\(0.0465\le1.5\times0.0939=0.1409\) →
-  \textbf{PASS}；不换算 \(P_{fa}\) 高达 0.355（\textbf{约 300
-  倍漂移}）。
-\end{itemize}
+\begin{table}[!htbp]\centering\small
+\caption{高斯背景下分母编码方式与对数虚警率变化的拟合斜率}\label{tab:5}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrr@{}}\toprule
+编码方式 & 全部三档 & 超过参照值的档位 & 后者的拟合点数\\\midrule
+全局线性 & 4.177 & 1.955 & 2\\
+全局对数 & 2.037 & 1.838 & 2\\
+分块线性 & 2.033 & 2.033 & 3\\
+分块对数 & 2.037 & 1.838 & 2\\
+FP16 & 约 0 & — & 0\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
 
-\subsubsection{设置 3：跨传感器 S1→GF-3 ------
-Limitation}\label{ux8bbeux7f6e-3ux8de8ux4f20ux611fux5668-s1gf-3-limitation}
+\begin{table}[!htbp]\centering\small
+\caption{全局线性编码与对数编码的虚警率对数变化}\label{tab:6}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrr@{}}\toprule
+$\varepsilon_\sigma$ & 线性编码 & 对数编码 & 绝对变化之比（线性/对数）\\\midrule
+0.02 & $-3.2\times10^{-4}$ & $4.8\times10^{-3}$ & 0.067\\
+0.05 & 0.0603 & 0.0355 & 1.70\\
+0.10 & 0.2339 & 0.1268 & 1.85\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
 
-\begin{quote}
-需 GF-3 上同一模型（不重训）的分数场 dump，本项目无 GF-3
-数据，未执行。``同设备搬运''主张已由设置 1/2
-实测覆盖；跨传感器留作后续工作，不纳入本文结论。
-\end{quote}
+编码方式的影响在较大步长下更明显。半步长为 0.10 时，对数编码将平均对数变化从 0.2339 降至 0.1268（表~\ref{tab:6}）。半步长为 0.02 时，两种编码的绝对变化都小于 FP16 参照值。正是这个接近零的观测值使全局线性编码的三点斜率升至 4.177。去掉该点后只余两个拟合点。重尾背景下，四种编码的斜率在 1.02 至 1.54 之间，因此不能由高斯背景的有限档位推断普遍的二次关系。
 
-\subsubsection{E5
-判定与创新点支撑}\label{e5-ux5224ux5b9aux4e0eux521bux65b0ux70b9ux652fux6491}
+\FloatBarrier\needspace{5\baselineskip}
+\subsection{量化配置更新后的阈值迁移}
 
-\textbf{Table 6c　E5 总判定}
+固定目标模型的分数场，比较保留源浮点阈值、直接复用旧整数码、按步长换算整数码和在目标模型重新标定四种做法。每幅图像都在源模型的标定块上确定阈值，在目标模型同图的测量块上统计虚警。源模型与目标模型使用相同的空间划分。这里的换算只需已有阈值码和两套配置参数，但逐图求源阈值仍需同一幅图像的源模型分数与背景标注。
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}lllll@{}}
-\toprule\noalign{}
-设置 & 搬运漂移 & 重标定漂移 & 验收线 \(1.5\times\) & 判定 \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-1 A→B & 0.1113 & 0.1347 & 0.2020 & \textbf{PASS} \\
-2 FP16→INT8 & 0.0465 & 0.0939 & 0.1409 & \textbf{PASS} \\
-\end{longtable}
-}
+迁移实验将输出概率反变换为对数几率，按 $64\times64$ 像素块计算中位数和标准差，再作局部标准化。每个完整块有 84 个位置，计算统计量时保留目标和补边，求阈值及统计虚警时才应用背景掩膜。源侧使用浮点标准差，目标侧将标准差舍入到 $1/128$ 的整数倍。两侧的阈值编码都左移 16 位，单位为 $h=\Delta_s/(2^{16}\Delta_\sigma)$。若源整数码为 $T_A$，换算后的整数码为 $T_B=\operatorname{round}(T_A h_A/h_B)$。
 
-\textbf{这是''只有这类板子能做''的最强证据}：搬运规则是整数格点间的纯函数映射，依赖
-A1（格点逐 bit 可复现）与 A3（scale 编译期可读）的合取；浮点 GPU
-流水线没有承载阈值的全局格点，该映射无从定义（§3.6.1）。搬运使
-\(P_{fa}\) 贴近 \(\alpha\)（漂移 \(\le0.11\)），而不换算在设置2 下漂移
-300 倍------\textbf{搬运的必要性与正确性都有硬证据}。
+\begin{table}[!htbp]\centering\small
+\caption{各配置的分类头尺度与阈值编码参数}\label{tab:7}
+\setlength{\tabcolsep}{3.8pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrrr@{}}\toprule
+配置 & 分类头 1 & 分类头 2 & 分类头 3 & $\Delta_s$ & $\Delta_\sigma$\\\midrule
+FP16 & — & — & — & 0.0078125 & 0.0078125\\
+INT8 & 0.00069389 & 0.00132388 & 0.00055170 & 0.00077622 & 0.0078125\\
+INT8-A & 0.00075875 & 0.00133807 & 0.00043823 & 0.00082353 & 0.0078125\\
+INT8-B & 0.00067503 & 0.00122213 & 0.00039944 & 0.00073719 & 0.0078125\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
 
-Fig.16--19 从三个维度扩展 E5 的证据面。\textbf{Fig.16（α
-扫描）}：\(\alpha\in\{10^{-4},3{\times}10^{-4},10^{-3},3{\times}10^{-3},10^{-2}\}\)
-五档下逐场景标定并池化测量（\(n_{\mathrm{meas}}=949703\)），搬运后的实测
-\(P_{fa}\) 为
-\(2.7{\times}10^{-4}/5.1{\times}10^{-4}/1.2{\times}10^{-3}/3.0{\times}10^{-3}/9.7{\times}10^{-3}\)------全档与名义
-\(\alpha\) 同量级且随 \(\alpha\) 单调跟随，契约不只在 \(\alpha=10^{-3}\)
-单点成立。\textbf{Fig.17（逐场景 ECDF）}：按场景统计 \(P_{fa}\)
-的经验分布并标注 \(2\alpha\) 违约线------不换算列 \textbf{72.0\%}
-的场景超出 \(2\alpha\)，搬运列降至 \textbf{18.5\%}（median
-\(9.52{\times}10^{-4}\)，最差场景
-\(1.11{\times}10^{-2}\)）：搬运把违约从''普遍现象''压缩到''个别尾部场景''。
+以 FP16 在 $[-16,-8)$ 内的浮点间距为参照，按式~\eqref{eq:5} 计算三种 INT8 配置的共同步长（表~\ref{tab:7}）。各配置的背景越阈率均按式~\eqref{eq:4} 在 628\,745 个测量位置上汇总。这样每个背景格点的权重相同，而表~\ref{tab:1} 中每幅图像的权重相同。
 
-\textbf{Fig.18--19（近岸/远洋分组稳健性）}：以亮像素占比（灰度
-\(>0.55\)）作为陆地代理、\(\mathrm{land}\ge0.05\) 判近岸，232 个 test
-场景划分为\textbf{近岸 41 / 远洋 191} 两组。Fig.18
-给出两组各三个典型场景的检测可视化（近岸场景陆地强散射背景下舰船仍被完整检出、虚警个位数）；Fig.19
-分组统计：近岸组池化 \(P_{fa}\)------搬运 \(1.11{\times}10^{-3}\) /
-不换算 \(3.63{\times}10^{-3}\) / 重标定
-\(1.06{\times}10^{-3}\)；远洋组------\(1.33{\times}10^{-3}\) /
-\(3.86{\times}10^{-3}\) /
-\(1.43{\times}10^{-3}\)。\textbf{搬运在两组均贴近重标定上界}（近岸不换算恶化
-\(3.3\times\)），契约的守约性不依赖于海况纯净度------近岸强散射杂波不破坏搬运规则。
+\begin{table}[!htbp]\centering\small
+\caption{更换训练后量化校准集时 INT8-A 至 INT8-B 的逐图迁移}\label{tab:8}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrr@{}}\toprule
+目标侧判决 & 背景越阈数 & $\widehat P_{\mathrm{fa}}$ & 对数偏差 $D_{\mathrm{fa}}$ & 命中框数\\\midrule
+尺度换算 & 750 & $1.1929\times10^{-3}$ & 0.0766 & 364\\
+保留浮点阈值 & 750 & $1.1929\times10^{-3}$ & 0.0766 & 364\\
+目标重标定 & 846 & $1.3455\times10^{-3}$ & 0.1289 & 362\\
+复用旧码 & 2\,311 & $3.6756\times10^{-3}$ & 0.5653 & 419\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
 
-\begin{figure}
+INT8-A 和 INT8-B 的 $\mathrm{mAP}_{50}$ 分别为 97.93\% 和 98.20\%。配置更新使单位缩小约 10.5\%，维持同一数值阈值所需的整数码相应增大约 11.7\%。表~\ref{tab:8} 中，复用旧码时背景越阈数是换算后的 3.08 倍，同时多命中 55 个框。换算与重标定的框命中数仅相差 2 个，但在单幅图像上两者的背景越阈数仍可能相差较大。
+
+同一个门限在不同图像上与目标重标定的结果有多接近，还取决于门限附近的分数分布。图像 000561 的整数码由 1\,917\,794 换算为 2\,142\,403 后，2\,211 个测量位置中只有 1 个越阈，复用旧码和重新标定则分别有 17 个和 14 个越阈（图~\ref{fig:10}）。在图像 000579 上，整数码由 2\,083\,543 换算为 2\,327\,564 后，背景越阈数从 16 降至 1，与重新标定相同（图~\ref{fig:11}）。两幅图均按复用与换算之间的虚警差异选取。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.16 α 扫描（E5 设置1 口径，逐场景标定 + 池化测量，n\_meas=949703）：名义 α∈\{1e-4, 3e-4, 1e-3, 3e-3, 1e-2\}（对角线）与实测池化 P\_fa 对照，全档同量级单调跟随。}]{sample_calib_alpha.png}
-\caption*{Fig.16 α 扫描（E5 设置1 口径，逐场景标定 +
-池化测量，n\_meas=949703）：名义 α∈\{1e-4, 3e-4, 1e-3, 3e-3,
-1e-2\}（对角线）与实测池化 P\_fa 对照，全档同量级单调跟随。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_transport.png}
+\caption{图像 000561 的三种阈值处理结果。各列共用相同的 INT8-B 分数和测量位置。}\label{fig:10}
 \end{figure}
 
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.17 逐场景 P\_fa 的经验 CDF（E5 设置1，232 场景，log-x）：虚线为 2α 违约线。不换算 72.0\% 场景违约，搬运降至 18.5\%（median 9.52e-4，max 1.11e-2），重标定为 oracle 上界。}]{sample_pfa_cdf.png}
-\caption*{Fig.17 逐场景 P\_fa 的经验 CDF（E5 设置1，232
-场景，log-x）：虚线为 2α 违约线。不换算 72.0\% 场景违约，搬运降至
-18.5\%（median 9.52e-4，max 1.11e-2），重标定为 oracle 上界。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_transport_mosaic.png}
+\caption{图像 000561 与 000579 的逐图对照。各列依次为尺度换算、旧码复用和目标重标定。}\label{fig:11}
 \end{figure}
 
-\begin{figure}
+\begin{table}[!htbp]\centering\small
+\caption{从 FP16 切换至混合校准 INT8 时的逐图迁移}\label{tab:9}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrr@{}}\toprule
+目标侧判决 & 背景越阈数 & $\widehat P_{\mathrm{fa}}$ & 对数偏差 $D_{\mathrm{fa}}$ & 命中框数\\\midrule
+尺度换算 & 676 & $1.0752\times10^{-3}$ & 0.0315 & 340\\
+保留浮点阈值 & 676 & $1.0752\times10^{-3}$ & 0.0315 & 340\\
+目标重标定 & 750 & $1.1929\times10^{-3}$ & 0.0766 & 355\\
+复用旧码 & 229\,857 & $3.6558\times10^{-1}$ & 2.5630 & 543\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+从 FP16 切换到混合校准 INT8 时，目标端每个阈值码所代表的增量仅为源端的 9.94\%（表~\ref{tab:9}）。直接复用使正阈值接近零，背景越阈率升至 0.36558，约为名义值的 366 倍。换算后该比例为 0.001075，代价是相对目标重标定少命中 15 个框。以图像为单位进行 10\,000 次配对自举，换算相对重标定的框命中率差为 $-2.75$ 个百分点，95\% 置信区间为 $[-5.41,-0.34]$ 个百分点。局部标准化时，强目标本身也会抬高块内标准差，因而恢复阈值的数值含义未必能恢复目标响应。
+
+两组实验中，尺度换算和保留源浮点阈值的判决逐点相同。进一步将目标侧对数几率、局部中位数和标准差分别编码为整数，采用 64 位有符号整数直接比较乘积。每组的 1\,948\,800 个位置中均有 3 处与解码后的浮点比较不同，其中 1 处在标定区，2 处在补边区。测量集虚警计数和框命中数均未改变。
+
+即便保持量化配置不变，逐图估计的门限也会偏离预期工作点。在 INT8-A 上保留浮点分母，直接对每幅图像的标准化分数取分位数，得到图~\ref{fig:12} 的标定曲线。当 $\alpha$ 依次为 $10^{-4}$、$3\times10^{-4}$、$10^{-3}$、$3\times10^{-3}$ 和 $10^{-2}$ 时，实测虚警率分别为 $4.55\times10^{-4}$、$6.82\times10^{-4}$、$1.25\times10^{-3}$、$3.03\times10^{-3}$ 和 $1.033\times10^{-2}$。最小工作点的实测值达到名义值的 4.55 倍。单幅图像可用于估计极端分位数的背景位置有限，收紧名义虚警率时尤其容易受少数高分样本影响。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.18 近岸/远洋典型场景检测可视化（INT8 OM，逐场景 λ，α=10\^{}-3）：上排近岸（001159 陆地占比 0.388、10 艘；001089、0.316、5 艘；001081、0.314、2 艘），下排远洋（000649 / 000141 / 000159，陆地占比 ≈0.001）。框=GT，点=命中，红×=虚警。}]{sample_inshore_mosaic.png}
-\caption*{Fig.18 近岸/远洋典型场景检测可视化（INT8 OM，逐场景
-λ，α=10\^{}-3）：上排近岸（001159 陆地占比 0.388、10
-艘；001089、0.316、5 艘；001081、0.314、2 艘），下排远洋（000649 /
-000141 / 000159，陆地占比 ≈0.001）。框=GT，点=命中，红×=虚警。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_calib_alpha.png}
+\caption{INT8-A 的逐图标定曲线。虚线表示实测虚警率等于名义值。}\label{fig:12}
 \end{figure}
 
-\begin{figure}
+从 232 幅图像的虚警率分布还可以看出，INT8-A 至 INT8-B 的阈值换算改变了高虚警图像所占的比例（图~\ref{fig:13}）。复用旧码时有 160 幅图像的虚警率超过 $2\alpha$，尺度换算后降至 48 幅，占比分别为 69.0\% 和 20.7\%。换算后的中位数为 $8.39\times10^{-4}$，最大值为 $9.26\times10^{-3}$。即使汇总值接近目标，仍有约五分之一的图像超过名义值的两倍。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.19 近岸/远洋分组契约稳健性（E5 设置1，近岸 41 / 远洋 191 场景）：(a) 分组逐场景 P\_fa 的 ECDF；(b) 分组池化 P\_fa 柱状（log-y），三列对照。搬运在两组均贴近重标定上界；近岸组不换算恶化 3.3×。}]{sample_inshore_pfa.png}
-\caption*{Fig.19 近岸/远洋分组契约稳健性（E5 设置1，近岸 41 / 远洋 191
-场景）：(a) 分组逐场景 P\_fa 的 ECDF；(b) 分组池化 P\_fa
-柱状（log-y），三列对照。搬运在两组均贴近重标定上界；近岸组不换算恶化
-3.3×。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_pfa_cdf.png}
+\caption{INT8-A 至 INT8-B 迁移中三种阈值处理方式的逐图虚警率经验分布。}\label{fig:13}
 \end{figure}
 
-Fig.20--22
-进一步展开近岸/远洋维度。\textbf{Fig.20（扩展场景检测拼图）}：在 Fig.18
-之外另取近岸 4 场景（000231 陆地占比 0.267、5 艘；000749、0.261、5
-艘；000229、0.255、4 艘；000641、0.226、2 艘）与远洋 4 场景（000689 /
-000691 / 000169 / 000109，陆地占比
-\(\approx0.001\)）------近岸组包含港口驻泊、岸线毗邻等强杂波构型，远洋组舰船目标全部完整命中、虚警
-0--2 个。\textbf{Fig.21（分数场热图）}：与 Fig.18
-同源场景的检测头输出概率场（power-law
-色标），可直观看到陆地区域虽然产生大片高分背景（近岸场景亮区占比
-0.31--0.43），但逐场景 \(\lambda\)
-依杂波分布自适应抬高，告警仍只落在舰船位置------这解释了 Fig.19
-中''近岸不换算恶化但搬运守约''的机理。\textbf{Fig.22（逐场景散点）}：232
-场景的
-\(P_{fa}\)（log-y）对陆地占比作散点，搬运与不换算双面板------\(\mathrm{corr}(\mathrm{land},\log_{10}P_{fa})\)
-分别仅 \(+0.044\) /
-\(+0.023\)，即换算后的逐场景守约性与陆地占比\textbf{基本不相关}；对照组不换算的违约场景在两个子集中均匀分布，说明违约源于量化漂移而非陆地杂波本身。
+为观察强散射背景的影响，以归一化灰度大于 0.55 的像素占比作为陆地覆盖的近似指标。亮像素占比至少为 5\% 的 41 幅图像归入近岸组，其余 191 幅归入远洋组。亮像素也可能来自船体或其他强散射体，分组仅描述图像外观。图~\ref{fig:14} 将图像 001159、001089、001081 与低亮像素占比的三幅图像并列，前者的亮像素占比分别达到 38.8\%、31.6\% 和 31.4\%。
 
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.20 近岸/远洋扩展场景检测可视化（INT8 OM，逐场景 λ，α=10\^{}-3，与 Fig.18 场景不重叠）：上排近岸（000231 陆地占比 0.267、5 艘；000749、0.261、5 艘；000229、0.255、4 艘；000641、0.226、2 艘），下排远洋（000689 / 000691 / 000169 / 000109，陆地占比 ≈0.001）。框=GT，点=命中，红×=虚警。}]{sample_inshore_det2.png}
-\caption*{Fig.20 近岸/远洋扩展场景检测可视化（INT8 OM，逐场景
-λ，α=10\^{}-3，与 Fig.18 场景不重叠）：上排近岸（000231 陆地占比
-0.267、5 艘；000749、0.261、5 艘；000229、0.255、4 艘；000641、0.226、2
-艘），下排远洋（000689 / 000691 / 000169 / 000109，陆地占比
-≈0.001）。框=GT，点=命中，红×=虚警。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_inshore_mosaic.png}
+\caption{按亮像素占比分组的六幅 SSDD 图像。上排为近岸组，下排为远洋组，标记为逐图概率阈值下的响应。}\label{fig:14}
 \end{figure}
 
-\begin{figure}
+在图~\ref{fig:15} 中，近岸组复用、换算和重标定的汇总虚警率依次为 $4.01\times10^{-3}$、$1.62\times10^{-3}$ 和 $1.60\times10^{-3}$，远洋组相应为 $3.61\times10^{-3}$、$1.11\times10^{-3}$ 和 $1.29\times10^{-3}$。两组在换算后均接近各自的重标定结果。即便如此，近岸组换算后的汇总虚警率仍比远洋组高约 47\%。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.21 近岸/远洋场景检测头分数场热图（head 1，power-law 色标，叠加 GT 框）：上排近岸（000931 陆地占比 0.427；001159、0.388、10 艘；001089、0.316、5 艘；001081、0.314、2 艘），下排远洋（000649 / 000659 / 000151 / 000289，陆地占比 ≈0.001）。近岸场景陆地大片高分背景下告警仍集中于舰船位置，直观展示逐场景 λ 的杂波自适应机理。}]{sample_inshore_heat.png}
-\caption*{Fig.21 近岸/远洋场景检测头分数场热图（head 1，power-law
-色标，叠加 GT 框）：上排近岸（000931 陆地占比 0.427；001159、0.388、10
-艘；001089、0.316、5 艘；001081、0.314、2 艘），下排远洋（000649 /
-000659 / 000151 / 000289，陆地占比
-≈0.001）。近岸场景陆地大片高分背景下告警仍集中于舰船位置，直观展示逐场景
-λ 的杂波自适应机理。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_inshore_pfa.png}
+\caption{两组图像在尺度换算后的逐图虚警率经验分布，以及三种阈值处理方式的汇总结果。}\label{fig:15}
 \end{figure}
 
-\begin{figure}
+逐图概率阈值只保留连续响应中的一部分。图~\ref{fig:16} 中的四幅近岸图像有 22.6\% 至 26.7\% 的像素超过亮度界限。图~\ref{fig:17} 中，图像 000931 的这一比例达到 42.7\%，检测头在局部形成的连续响应区内仍有许多位置未达到门限。图~\ref{fig:14} 和图~\ref{fig:16} 均用各图的输出概率估计阈值，跨配置迁移的比较则采用图~\ref{fig:15} 中相同测量位置上的配对结果。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.22 逐场景 P\_fa 与陆地占比散点（E5 设置1，232 场景，log-y，transport / no\_convert 双面板）：corr(land, log10 P\_fa) 分别为 +0.044 / +0.023，守约性与陆地占比基本不相关。}]{sample_inshore_scatter.png}
-\caption*{Fig.22 逐场景 P\_fa 与陆地占比散点（E5 设置1，232
-场景，log-y，transport / no\_convert 双面板）：corr(land, log10 P\_fa)
-分别为 +0.044 / +0.023，守约性与陆地占比基本不相关。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_inshore_det2.png}
+\caption{近岸组与远洋组各四幅图像的概率阈值判决。矩形表示舰船标注，红叉表示保护区外的响应。}\label{fig:16}
 \end{figure}
 
-Fig.23 以分组箱线形式对上述散点做统计汇总：近岸（41 场景）与远洋（191
-场景）逐场景 \(P_{fa}\)
-分布并排对照，三列分别对应搬运、不换算、逐场景重标定（oracle
-上界）。关键观察：\textbf{(i) 搬运模式下两组中位数持平}------近岸
-\(9.58{\times}10^{-4}\) / 远洋 \(9.52{\times}10^{-4}\)，均紧贴名义
-\(\alpha=10^{-3}\)，说明 \(\lambda_{int}\)
-换算后的守约性\textbf{不因陆地杂波而系统性偏移}；超过 \(2\alpha\)
-的违约场景占比两组亦接近（14.6\% vs 19.4\%）；\textbf{(ii)
-不换算对照两组同步恶化}------中位数升至 \(3.55{\times}10^{-3}\) /
-\(3.10{\times}10^{-3}\)（超 \(2\alpha\) 违约 75.6\% /
-71.2\%），且恶化幅度近岸与远洋相当，印证违约源于量化漂移而非陆地杂波本身；\textbf{(iii)
-逐场景重标定上界}两组中位数同样回归 \(\alpha\)
-附近（\(9.54{\times}10^{-4}\) /
-\(9.73{\times}10^{-4}\)）------搬运解的分组中位数与 oracle
-不可区分，是''免数据搬运逼近逐场景重标定''的分组级证据。
-
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.23 近岸 vs 远洋逐场景 P\_fa 箱线对比（E5 设置1，近岸 41 / 远洋 191 场景，α=10\^{}-3，log-y，抖动散点叠加）：(a) 搬运 λ\_int；(b) λ\_int 直接复用（不换算）；(c) 逐场景重标定（oracle）。箱体=四分位距，散点=单场景值。搬运两组中位数 9.58e-4 / 9.52e-4 持平且贴 α；不换算两组同步恶化至 3.55e-3 / 3.10e-3（\textgreater2α 违约 75.6\% / 71.2\%）。}]{sample_inshore_box.png}
-\caption*{Fig.23 近岸 vs 远洋逐场景 P\_fa 箱线对比（E5 设置1，近岸 41 /
-远洋 191 场景，α=10\^{}-3，log-y，抖动散点叠加）：(a) 搬运 λ\_int；(b)
-λ\_int 直接复用（不换算）；(c)
-逐场景重标定（oracle）。箱体=四分位距，散点=单场景值。搬运两组中位数
-9.58e-4 / 9.52e-4 持平且贴 α；不换算两组同步恶化至 3.55e-3 /
-3.10e-3（\textgreater2α 违约 75.6\% / 71.2\%）。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_inshore_heat.png}
+\caption{不同亮像素占比下的分类头概率场。幂律色标用于显示弱响应，矩形为舰船标注。}\label{fig:17}
 \end{figure}
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
+亮像素占比相近的图像，其虚警率仍可相差多个数量级（图~\ref{fig:18}）。对零虚警图像以 $10^{-9}$ 代替零后取常用对数，亮像素占比与对数虚警率的相关系数在换算和复用两种情况下分别为 0.160 和 0.077。该统计量对零值的处理敏感，不能单独用于判断岸线杂波的影响。
 
-\subsection{{[}E6{]} 热稳态契约保持（只有这块板能做 / Table
-7）}\label{e6-ux70edux7a33ux6001ux5951ux7ea6ux4fddux6301ux53eaux6709ux8fd9ux5757ux677fux80fdux505a-table-7}
-
-\textbf{目的}：连续运行至热稳态，区分''一次性测量''与''持续承诺''：温度只能经硬件路径影响推理，A1（整数确定性）预言判决统计量不漂移、时延可能漂移。
-\textbf{协议（如实说明）}：板端重放固定杂波帧序列------单图经
-\texttt{\_board\_frame\_fn}
-预处理一次后复用为恒定输入（\texttt{run\_e6.py}，source=``board''），每窗
-200 帧、共 8 窗（40 min），判决阈值 λ 窗外算一次后固定。输入恒定 ⇒ 各窗
-\(P_{fa}\) 恒定在 A1 下是\textbf{必然结果}，故本节 \(P_{fa}\) 列仅作
-sanity
-检查；\textbf{真正的检验量在时延列}（P99、\(T_{model}\)），它承载热稳态漂移的全部信息。
-
-\textbf{Table 7　E6 热稳态逐窗（INT8 复跑，板级 40 min）}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}lllll@{}}
-\toprule\noalign{}
-时间窗 & \(P_{fa}\) & P99 (ms) & \(T_{model}\) (ms) & 帧 \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-0--5 min & \(1.1905{\times}10^{-3}\) & 34.390 & 33.578 & 200 \\
-5--10 & \(1.1905{\times}10^{-3}\) & 34.423 & 33.604 & 200 \\
-10--15 & \(1.1905{\times}10^{-3}\) & 34.626 & 33.594 & 200 \\
-15--20 & \(1.1905{\times}10^{-3}\) & 34.403 & 33.613 & 200 \\
-20--25 & \(1.1905{\times}10^{-3}\) & 34.612 & 33.600 & 200 \\
-25--30 & \(1.1905{\times}10^{-3}\) & 34.413 & 33.618 & 200 \\
-30--35 & \(1.1905{\times}10^{-3}\) & 34.459 & 33.623 & 200 \\
-35--40 & \(1.1905{\times}10^{-3}\) & 34.423 & 33.587 & 200 \\
-\end{longtable}
-}
-
-\textbf{判定}：
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-量
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-值
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-阈值
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-通过
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-\(P_{fa}\) 漂移 \(|\log_{10}|\) & \textbf{0.0}（8
-窗恒定；重放下的必然结果，仅 sanity） & \(<0.15\) & ✓（弱） \\
-P99 跨窗极差 \((max-min)/\bar{T}_{model}\) &
-\textbf{0.69\%}（34.390--34.626 ms） & \(<0.15\) & ✓（核心证据） \\
-逐窗 headroom \((P99-T_{model})/T_{model}\) & mean \textbf{2.58\%}（max
-3.07\%） & \(<0.15\) & ✓ \\
-\(T_{model}\) 波动（CV） & \textbf{0.043\%}（33.602 ± 0.015 ms） &
-\(<0.15\) & ✓ \\
-\textbf{verdict} & \textbf{PASS} & & \\
-\end{longtable}
-}
-
-\textbf{双运行归属}：Table 7 为 INT8
-复跑（\texttt{code/results/e6/}）；第二运行为 asc-sar 仓库的 FP16
-板级运行（\texttt{asc-sar/code/results/e6/}，同协议 40 min、8
-窗、恒定帧重放），附带温度/功率采样：
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.3333}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-量
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-INT8 复跑（Table 7）
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-FP16（asc-sar）
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-\(T_{model}\) & 33.602 ± 0.015 ms（CV 0.043\%） & 27.694 ± 0.082 ms（CV
-0.295\%） \\
-P99 区间 & 34.390--34.626 ms & 28.160--28.664 ms \\
-逐窗 headroom mean（max） & 2.58\%（3.07\%） & 2.17\%（2.71\%） \\
-P99 跨窗极差 & 0.69\% & 1.76\% \\
-温度 / 功率 & 未采集 & 51.72--53.49 °C / 8.84--8.90 W \\
-\end{longtable}
-}
-
-\textbf{解读}：\(P_{fa}\) 8 窗恒为
-\(1.19{\times}10^{-3}\)------在恒定输入 + A1
-下这是必然结果（见协议说明），不构成独立证据，仅确认板端整数判决通路与仿真一致。\textbf{有效证据在时延列}：两配置
-40 min 连续负载下 P99 跨窗极差仅 0.69\%（INT8）/
-1.76\%（FP16）、\(T_{model}\) CV 0.043\%/0.295\%，均无热漂移趋势；FP16
-运行温度 51.7→53.5 °C 缓升期间时延不涨，结合 §4.1.1 遥测说明（CANN
-7.0.RC1 对 310B 不提供频率读数，频率列
-NaN），以时延稳定性佐证无降频。两个口径勿混：headroom
-是逐窗尾延迟相对该窗 \(T_{model}\) 的管线 jitter
-裕量，跨窗极差才是热漂移证据。FP16 运行的绝对 \(T_{model}\) 属 asc-sar
-变体测量配置，与 E8 benchmark 的 45.5 ms（FP16）不互比；E6
-的跨运行结论是''两配置各自 40 min
-无漂移趋势''，而非绝对时延对比。本节''只有这块板能做''的价值在于持续 40
-min 的板级测量本身，而非 \(P_{fa}\) 恒定性。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{{[}E7{]} 板级系统与''误警→负载''耦合（C3 / Fig.5 / Table
-8）}\label{e7-ux677fux7ea7ux7cfbux7edfux4e0eux8befux8b66ux8d1fux8f7dux8026ux5408c3-fig.5-table-8}
-
-\textbf{目的}：在真实部署回路中验证判决层的 host-free
-性质（C2），并量化粗糙海况下整数判决对下游候选负载的抑制（C3）；同时给出能效证据。
-\textbf{协议}：部署矩阵
-\{FP16,INT8\}×\{\textbf{全局模式}（\(\lambda_{\mathrm{glob}}\)，式
-3.2a，跨场景混合池标定）, \textbf{QCert 逐场景模式}（\(\lambda(x)\)，式
-3.2，逐场景分位标定）\}。海况分桶采用透明可复现的分桶器
-\texttt{SeaStateBucketer}（kmeans k=3，特征 = 杂波 cv / Weibull 形状 c /
-对比度），232 帧分桶 \{rough:35, medium:174, calm:23\}；负载抑制比取
-rough 子集（\(n_{rough}=35\)，产物
-\texttt{code/results/e7/table5a\_e7\_v2.csv}）。功率 9.31 W。两列对应
-§3.1.1 定义的两个运行点，非两种方法。
-\textbf{测量口径（如实）}：判决列系 host 上对整数判决参考实现
-\texttt{decide\_simple} 的计时（\texttt{time.perf\_counter}，\(10^4\)
-次取中位），即板端判决层耗时的 host 仿真上界，非板上实测；\(T_{model}\)
-不取自本实验，直接引用 E8 板级
-benchmark（\texttt{code/results/e8/latency.json}，acl\_infer --benchmark
-iters=200：FP16 45.5 ms / INT8 34.68 ms）；\(T_{e2e}=T_{model}+\)
-判决中位。 \textbf{Limitation（如实）}：负载抑制比仅在 rough
-子集（\(n_{rough}=35\)）上实测；逐场景模式''条件误警率均衡 ⇒
-候选负载与海况解耦''的机制链仅在本批海况下实测，全海况推广本文不作主张。
-
-\textbf{Table 8　E7 部署矩阵（板级 dump）}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-配置
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-cand P90(粗糙)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-判决 ms
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(T_{e2e}\) ms
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-P99 ms
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-P99/mean
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(P_{fa}\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-J/艘
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-FP16-全局 & 42.0 & 0.0238 & 45.525 & 45.538 & 1.00028 &
-\(1.000{\times}10^{-3}\) & 0.332 \\
-FP16-QCert & \textbf{9.0} & 0.0239 & 45.525 & 45.533 & 1.00018 &
-\(1.071{\times}10^{-3}\) & 0.333 \\
-INT8-全局 & 44.4 & 0.0244 & 34.705 & 34.712 & 1.00020 &
-\(0.999{\times}10^{-3}\) & 0.220 \\
-\textbf{INT8-QCert（本文）} & \textbf{9.0} & 0.0242 & 34.705 & 34.710 &
-1.00014 & \(1.071{\times}10^{-3}\) & 0.239 \\
-\end{longtable}
-}
-
-\textbf{判定}：
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}lll@{}}
-\toprule\noalign{}
-项 & FP16 & INT8 \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-粗糙 cand P90 比值 全局/QCert & \textbf{4.67×} & \textbf{4.93×} \\
-\(\mathrm{pass}_{cand}\)（\(\ge2\times\)） & ✓ & ✓ \\
-\(\mathrm{pass}_{dec}\)（\(<3\) ms） & ✓（0.024 ms，host 仿真上界） &
-✓ \\
-J/艘 drop & 0.997 & 0.921 \\
-\end{longtable}
-}
-
-\textbf{逐帧 \(P_{fa}\) 违约分布（F3 机制级证据，232 帧；违约 = 逐帧
-\(P_{fa}>c\alpha\)，产物
-\texttt{code/results/e7/e7\_pf\_summary.json}）}：
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 14\tabcolsep) * \real{0.1250}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-配置
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-子集
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-median
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-p90
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-max
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(>2\alpha\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(>5\alpha\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(<\alpha/2\)
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-全局 FP16 & 全 232 & 0.83α & 1.90α & 7.26α & 9.9\% & 1.7\% & 29.3\% \\
-全局 FP16 & rough 35 & 0.95α & 5.00α & 7.26α & \textbf{17.1\%} &
-\textbf{11.4\%} & 22.9\% \\
-全局 INT8 & 全 232 & 0.71α & 2.25α & 7.86α & 11.6\% & 1.7\% & 31.0\% \\
-全局 INT8 & rough 35 & 0.95α & 5.29α & 7.86α & \textbf{25.7\%} &
-\textbf{11.4\%} & 25.7\% \\
-QCert ×\{FP16,INT8\} & 全 232 + rough 35 & 1.07α & 1.07α & 1.07α &
-\textbf{0} & \textbf{0} & \textbf{0} \\
-\end{longtable}
-}
-
-\textbf{解读（性能提升）}： - \textbf{负载降低 4.7--4.9×
-的机制是条件误警率的场景间均衡，且有两层独立证据}。候选层（Table
-8）：逐场景模式按每场景 \(1-\alpha\) 分位标定 \(\lambda(x)\)，候选数
-\(\approx\alpha\,n_{\mathrm{cell}}\) 逐场景恒定（实测各档恒为
-9），与场景杂波强度无关；全局模式单一 \(\lambda_{\mathrm{glob}}\)
-只在混合分布上保 \(\mathbb{E}[P_{fa}]=\alpha\)，粗糙海况候选 P90 因此达
-42.0（FP16 4.67×）/ 44.4（INT8 4.93×）。逐帧违约层（上表）：全局模式的
-\(\lambda_{\mathrm{glob}}\) 固定 ⇒
-逐帧条件误警率随海况漂移------29.3\%/31.0\% 的帧低于
-\(\alpha/2\)（平静侧浪费），粗糙帧 17.1\%/25.7\% 超 \(2\alpha\)、11.4\%
-超 \(5\alpha\)（粗糙侧违约），最大漂移 7.26α/7.86α；QCert 逐帧恒为
-1.07α（min 0.95α），\textbf{232
-帧零违约}。两层证据同向：全局模式的期望守约与逐帧违约并存不矛盾------前者是池化期望的守约，后者正是候选负载随海况膨胀的直接原因；QCert
-以逐帧条件误警率均衡换取负载与海况解耦。\textbf{两列总 \(P_{fa}\) 同为
-\(\approx\alpha\)（\(1.00\) vs \(1.07\times10^{-3}\)）而候选差近 5
-倍，正是两运行点的分工证据而非矛盾}：全局模式优化 pooled 期望精度（E9
-err 0.0185），逐场景模式以期望精度为代价（err 0.201，单场景
-\(n_{\mathrm{cal}}\) 小）换取负载与海况解耦------下游
-NMS/复核负担不再随海况恶化而爆炸（限本批海况，见 Limitation）。 -
-\textbf{host-free 证据}：判决层耗时 \(0.024\) ms（host
-仿真上界，见协议）\(\ll 3\) ms，host 退出推理回路。 -
-\textbf{时延几乎无尾}：P99/mean
-\(\approx1.0002\)，端到端时延高度确定（整数判决无数据依赖分支）。 -
-\textbf{能效}：INT8-QCert 单船能耗 0.239 J/艘，\(T_{model}=34.68\)
-ms（INT8）vs 45.5 ms（FP16），\textbf{提速 1.31×}。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{{[}E8{]} 检测兼容性与对照（Table 9 / Fig.24 /
-Fig.36）}\label{e8-ux68c0ux6d4bux517cux5bb9ux6027ux4e0eux5bf9ux7167table-9-fig.24-fig.36}
-
-\textbf{目的}：证明 QCert 不牺牲检测性能，且远超经典
-CFAR。\(n_{box}=546\)，232 图。
-
-\textbf{Table 9　E8 兼容性对照（板级 dump）}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 12\tabcolsep) * \real{0.1429}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 12\tabcolsep) * \real{0.1429}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 12\tabcolsep) * \real{0.1429}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 12\tabcolsep) * \real{0.1429}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 12\tabcolsep) * \real{0.1429}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 12\tabcolsep) * \real{0.1429}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 12\tabcolsep) * \real{0.1429}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-方法
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(P_d\)@\(10^{-3}\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(P_d\)@\(10^{-4}\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-mAP50
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-实测 \(P_{fa}\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(R\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-时延 ms
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-CA-CFAR（像素域） & 0.1392 & 0.0751 & --- & \(2.950{\times}10^{-4}\) &
---- & --- \\
-YOLO11n + 全局阈值 & 0.9945 & 0.9872 & 98.27 & \(1.037{\times}10^{-3}\)
-& --- & 45.5 \\
-YOLO11n + QCert(FP16) & 0.9908 & --- & 98.27 & \(1.741{\times}10^{-3}\)
-& 1.0 & 45.5 \\
-YOLO11n + QCert(INT8) & 0.9908 & 0.9853 & 97.98 &
-\(1.741{\times}10^{-3}\) & 1.0 & 34.68 \\
-\textbf{QCert（完整）} & 0.9908 & 0.9853 & 97.98 &
-\(1.741{\times}10^{-3}\) & 1.0 & 34.68 \\
-\end{longtable}
-}
-
-\begin{quote}
-\textbf{标定协议（重要）}：Table 9 每一行在各自配置下\textbf{独立重标定}
-λ（FP16 行用 FP16 杂波分布、INT8 行用 INT8 分布，见 \texttt{run\_e8.py}
-\texttt{\_lambda\_global}），故 QCert(FP16) 与 QCert(INT8) 的实测
-\(P_{fa}\) 同为 \(1.741{\times}10^{-3}\)
-是''各自最优标定''的结果，而非同一 λ 跨配置直接复用------后者恰是 E5
-设置 2 所检验的搬运问题。QCert 各行均采用\textbf{全局模式}（式
-3.2a，\texttt{\_lambda\_global} 为跨场景混合池标定）；逐场景模式（式
-3.2）的负载特性见 E7。 \textbf{CA-CFAR 定位}：像素域 CA-CFAR
-为\textbf{未调优的 strawman
-基线}（guard=2、train=8，其余默认），其网格参数未精确命中
-\(\alpha\)（实测 \(2.95{\times}10^{-4}\) 低于名义 \(10^{-3}\)，\(P_d\)
-随之下压），仅作数量级对照，不构成公平竞争对手。
-\textbf{测量粒度注（\(\alpha\) 可达性，F2 定量交代）}：Table 9 各行的
-\(\alpha\) 口径受标定池有效样本量约束。按块内样本强相关折算的独立单元数
-\(n_{\mathrm{eff}}\) 逐场景仅 min 45 / median 50（\(n_{\mathrm{meas}}\)
-median 4116，产物
-\texttt{code/results/e8/e8\_neff\_summary.json}），故单场景可辨识的
-\(\alpha\) 下限 \(\sim 1/n_{\mathrm{eff}}\approx0.02\)（与 §3.3.1 的
-\(\alpha\ge1/(n_{\cal}+1)\) 下界一致）：\(\alpha=10^{-3}\) 档要求
-\(n_{\mathrm{eff}}\ge10^{3}\)，实测\textbf{没有任何场景}满足（比例
-0.000）；逐场景 \(P_{fa}\) 的量化步长 \(1/n_{\mathrm{meas}}\) median 为
-\(2.43{\times}10^{-4}>\alpha\)。因此 Table 9 的实测 \(P_{fa}\) 与
-\(P_d\)@\(10^{-4}\)/\(10^{-3}\)
-各档均为\textbf{跨场景合并}估计，\(\alpha\le\)
-逐场景量化步长的工作点不是本文可验证的口径。
-\end{quote}
-
-\textbf{判定}：
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}llll@{}}
-\toprule\noalign{}
-项 & 值 & 阈值 & 通过 \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-\(P_d\) gap vs 最强基线 & \(-0.0037\) & \(\ge-0.015\) & ✓ \\
-\(R\) & 1.0 & \(\le1.2\) & ✓ \\
-\(\Delta\)mAP50 & \(-0.29\) 点 & \(\le0.5\) 点 & ✓ \\
-\(P_{fa}\)@\(10^{-4}\) 可达 & True & --- & ✓ \\
-\textbf{pass} & \textbf{True} & & \\
-\end{longtable}
-}
-
-\textbf{解读（性能提升）}： -
-\textbf{兼容性无损}：相对最强复现基线（YOLO11n+全局阈值）\(P_d\) 仅差
-0.37 点，远优于 \(-1.5\) 点验收线；mAP 损失 0.29 点；\(R=1.0\)。 -
-\textbf{远超 CA-CFAR}：\(P_d\) 0.991 vs 0.139（\textbf{7
-倍}）------``你不是 CFAR''的辩护成立：QCert
-在承诺误警率的同时，检测力远超像素域 CFAR。 - \textbf{INT8 提速}：34.68
-ms vs FP16 45.5 ms，\textbf{1.31×}，且 \(P_d\) 不降。
-
-Fig.24 将 Table 9 的对照数字可视化为三面板柱状图：\textbf{(a)
-检测力}------\(P_d@10^{-3}\) / \(P_d@10^{-4}\) 双柱对照，QCert(INT8)
-0.9908 / 0.9853 与 YOLO11n+全局阈值 0.9945 / 0.9872 几乎并排（gap 0.37 /
-0.19 点），CA-CFAR 仅 0.1392 / 0.0751，7 倍差距一目了然；\textbf{(b)
-实测 \(P_{fa}\) vs 契约带}------log 轴柱高叠加 \([\alpha, 2\alpha]\)
-阴影带（\(\alpha=10^{-3}\)）：QCert FP16/INT8 同为
-\(1.741{\times}10^{-3}\)，落于契约带上沿附近（\(R=1.0\)，在 \(2\alpha\)
-容差内）；全局阈值 \(1.037{\times}10^{-3}\)
-亦在带内但\textbf{无契约保证}（阈值不可跨配置搬运，见 E5 设置
-2）；\textbf{(c) 板级时延}------INT8 34.68 ms 对 FP16 45.5 ms 的 1.31×
-加速以箭头标注，直观呈现量化部署收益。
-
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.24 E8 对照/SOTA 可视化对比（板级 dump，α=10\^{}-3，契约带 {[}α,2α{]}）：(a) P\_d@10\^{}-3 / 10\^{}-4 双柱------CA-CFAR 0.1392 / 0.0751，全局阈值 0.9945 / 0.9872，QCert(INT8) 0.9908 / 0.9853；(b) 实测 P\_fa（log-y）------QCert 1.741e-3 落契约带，全局阈值 1.037e-3 在带内但无搬运保证；(c) 时延------34.68 vs 45.5 ms（1.31× 提速）。}]{sample_sota_bar.png}
-\caption*{Fig.24 E8 对照/SOTA 可视化对比（板级 dump，α=10\^{}-3，契约带
-{[}α,2α{]}）：(a) P\_d@10\^{}-3 / 10\^{}-4 双柱------CA-CFAR 0.1392 /
-0.0751，全局阈值 0.9945 / 0.9872，QCert(INT8) 0.9908 / 0.9853；(b) 实测
-P\_fa（log-y）------QCert 1.741e-3 落契约带，全局阈值 1.037e-3
-在带内但无搬运保证；(c) 时延------34.68 vs 45.5 ms（1.31× 提速）。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_inshore_scatter.png}
+\caption{亮像素占比与逐图虚警率的关系。左图为尺度换算，右图为复用旧码。}\label{fig:18}
 \end{figure}
 
-Fig.36 将本文与\textbf{公开 SOTA
-及相关工作}放入同一坐标系做三面板对比（配合 §2 Table 0
-的覆盖矩阵）：\textbf{(a) SSDD mAP50 横向对比}------AC-YOLO
-96.7、BESW-YOLO 97.3、LSD-DETR 97.3、LAMFDet 99.5（公开论文口径），本文
-FP16 98.27 / INT8+QCert 97.98：INT8+QCert 落在
-AC-YOLO/BESW-YOLO/LSD-DETR 之上，且距自身 FP16 仅 0.29 点，远在 ±1 mAP
-的量化部署验收门限内（绿色带）------即''契约保证几乎不花精度预算''；LAMFDet
-99.5 系同数据集上的专门化架构，其数字不含任何
-\(P_{fa}\)/板级契约主张（见 (b) 列）。\textbf{(b) 审计维度覆盖矩阵}（§2
-Table 0 的可视化）：SAR 检测 SOTA 只覆盖''报 mAP''一列；PTQ/QAT
-工作线覆盖 mAP + 部分定点算术/板级实测，但均无尾分位数 \(P_{fa}\)@α
-主张；经典 CFAR/CFARnet 有 \(P_{fa}\)
-主张但无学习检测力与板级部署；conformal
-系（SeqCRC）无杂波建模亦无板级；唯本文 QCert
-在五个审计维度上全覆盖。\textbf{(c) \(P_d@10^{-3}\)
-板级对照}------CA-CFAR（strawman）0.139、YOLO11n+全局阈值
-0.995、QCert(INT8) 0.991，配 1.31× 提速注记：检测力与契约保证同框成立。
+尺度换算后，近岸与远洋两组逐图虚警率的中位数分别为 $1.07\times10^{-3}$ 和 $8.03\times10^{-4}$，超过 $2\alpha$ 的比例分别为 24.4\% 和 19.9\%（图~\ref{fig:19}）。复用旧码时，中位数升至 $3.07\times10^{-3}$ 和 $2.92\times10^{-3}$，超过 $2\alpha$ 的比例分别为 73.2\% 和 68.1\%。目标重标定所得中位数为 $8.79\times10^{-4}$ 和 $8.71\times10^{-4}$。两组均可通过换算减少因单位变化而产生的额外虚警。近岸组较高的汇总虚警率和较宽的图像间差异仍需在目标场景上检验。
 
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.36 与 SOTA / 相关工作对比三面板：(a) SSDD mAP50------AC-YOLO 96.7、BESW-YOLO 97.3、LSD-DETR 97.3、LAMFDet 99.5 vs 本文 FP16 98.27 / INT8+QCert 97.98（绿色带 = FP16±1 mAP 量化验收门限，INT8 距 FP16 仅 0.29 点）；(b) Table 0 审计维度覆盖矩阵（✓/✗/△，唯 QCert 五维全覆盖）；(c) P\_d@α=1e-3 板级对照------CA-CFAR 0.139 / 全局阈值 0.995 / QCert(INT8) 0.991，附 1.31× 提速。}]{fig33_sota_compare.png}
-\caption*{Fig.36 与 SOTA / 相关工作对比三面板：(a) SSDD
-mAP50------AC-YOLO 96.7、BESW-YOLO 97.3、LSD-DETR 97.3、LAMFDet 99.5 vs
-本文 FP16 98.27 / INT8+QCert 97.98（绿色带 = FP16±1 mAP
-量化验收门限，INT8 距 FP16 仅 0.29 点）；(b) Table 0
-审计维度覆盖矩阵（✓/✗/△，唯 QCert 五维全覆盖）；(c) P\_d@α=1e-3
-板级对照------CA-CFAR 0.139 / 全局阈值 0.995 / QCert(INT8) 0.991，附
-1.31× 提速。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_inshore_box.png}
+\caption{近岸与远洋组的逐图虚警率分布。箱体表示四分位距，散点代表单幅图像。}\label{fig:19}
 \end{figure}
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
+逐图迁移可以在同一幅图像上隔离门限编码的影响。对于更新后才采集的图像，源端通常没有相应的逐图门限。为模拟这种情形，我们另将 232 幅图像按文件名顺序分成五折，各含 47、47、46、46 和 46 幅图像。每次用四折的全部有效背景估计全局阈值，对留出折的图像进行判决，其标注仅用于事后计数。合计测量 1\,302\,255 个背景位置。
 
-\subsection{{[}E9{]} 消融与失败分析（Table 10 / Fig.25--29 /
-Fig.35）}\label{e9-ux6d88ux878dux4e0eux5931ux8d25ux5206ux6790table-10-fig.2529-fig.35}
+在原始对数几率上，FP16 的五个全局阈值均为负值，范围为 $-7.180$ 至 $-6.055$。直接向 INT8 写入旧码会将阈值提高到 $-0.713$ 至 $-0.602$，只有 56 个背景位置越阈，共命中 524 个框。尺度换算后有 1\,268 个背景位置越阈，共命中 543 个框。汇总虚警率为名义值 $10^{-3}$ 的 0.974 倍，各折比值却从 0.224 到 2.894。与前述逐图实验相比，这里同时改变了分数定义和标定样本的来源，因此两组结果的差异不能单独归因于标定方式。两组中复用旧码的影响方向相反，恰与正负阈值向零收缩时的变化一致。
 
-\textbf{目的}：支撑方法论选择（块抽样、标定样本量、全局 vs
-逐场景、除法消除、桶数）。
+\FloatBarrier\needspace{5\baselineskip}
+\subsection{板端推理稳定性与候选负载}
 
-\textbf{Table 10a　E9 块抽样 keep 比（真实，232 图，reps=10）}
+连续运行时，即使模型每次产生完全相同的分数，计算这些分数所需的时间也可能变化。为分离输入变化与运行时间的影响，我们对一幅图像只做一次预处理，固定阈值后在板端连续重放 40 min。每 5 min 取窗口末尾的 200 帧，统计模型推理的平均时延及第 99 百分位数（P99）。计时从模型调用开始，到取得原始输出结束，不含解码与非极大值抑制（NMS）。重放越阈率以去除补边后的格点为分母，阈值也由同一输入确定。由于该统计保留了目标位置，它只能反映重复推理时越阈计数的稳定性。
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}llll@{}}
-\toprule\noalign{}
-keep & \(P_{fa}\) & err & \(n_{\mathrm{eff}}\) \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-1.0 & \(1.590{\times}10^{-3}\) & 0.201 & 49.8 \\
-0.25 & \(1.769{\times}10^{-3}\) & 0.248 & 24.9 \\
-0.125 & \(2.372{\times}10^{-3}\) & 0.375 & 12.0 \\
-0.0625 & \(4.717{\times}10^{-3}\) & 0.674 & 6.0 \\
-\end{longtable}
-}
+\begin{table}[!htbp]\centering\small
+\caption{INT8 模型连续重放 40 min 的逐窗时延与越阈率}\label{tab:10}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrr@{}}\toprule
+时间窗（min） & 重放越阈率 & P99（ms） & 平均时延（ms） & 帧数\\\midrule
+0–5 & $1.1905\times10^{-3}$ & 34.390 & 33.578 & 200\\
+5–10 & $1.1905\times10^{-3}$ & 34.423 & 33.604 & 200\\
+10–15 & $1.1905\times10^{-3}$ & 34.626 & 33.594 & 200\\
+15–20 & $1.1905\times10^{-3}$ & 34.403 & 33.613 & 200\\
+20–25 & $1.1905\times10^{-3}$ & 34.612 & 33.600 & 200\\
+25–30 & $1.1905\times10^{-3}$ & 34.413 & 33.618 & 200\\
+30–35 & $1.1905\times10^{-3}$ & 34.459 & 33.623 & 200\\
+35–40 & $1.1905\times10^{-3}$ & 34.423 & 33.587 & 200\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
 
-\begin{quote}
-注：err \(=|\log_{10}(P_{fa}/\alpha)|\)（偏离度，与 §4.1.4
-契约度量同口径）；\(n_{\mathrm{eff}}\)
-为测量块数（块抽样后，场景均值）。keep 下降同时压缩标定池
-\(n_{\mathrm{cal}}\) 与 \(n_{\mathrm{eff}}\)：keep=0.0625 档
-\(n_{\mathrm{cal}}\approx5\times10^{2}\)，契约下界
-\(\alpha\ge1/(n_{\mathrm{cal}}+1)\approx2\times10^{-3}\) 已高于名义
-\(\alpha=10^{-3}\)，该档 \(P_{fa}=4.7\times10^{-3}\)
-恰被顶到下界量级------err 随 keep 的单调恶化是秩涨落放大与 \(\alpha\)
-下界抬升的共同结果（式 3.5 声明
-(i)），是本表的理论解读而非异常。keep=1.0 行的 60\% 偏离与 E0 表
-FP16/INT8 的绝对水平（\(D\approx0.33\)）同因------标定与测量集构造差异 +
-有限标定池，\textbf{与 E0 的 NO-GO 判定无因果关系}：E0 由存在性门
-\(R=0.969<1.5\) 判定，与 \(P_{fa}\) 绝对水平无关。
-\end{quote}
+连续运行的第三个窗口内，P99 达到 34.626 ms，末窗回落至 34.423 ms，与首窗相差 0.033 ms（表~\ref{tab:10}）。各窗 P99 比本窗均值平均高 2.58\%，相对首窗 P99 的最大偏移为 0.69\%。八个窗口的越阈率保持不变。这与前述固定输入的重复性实验一致。
 
-Fig.25 以折线形式呈现该扫描的两面：(a) \(P_{fa}\) 随 keep
-下降的单调抬升；(b) 契约误差 err 与有效测量块数 \(n_{\mathrm{eff}}\)
-的关系------err 增长曲线与有限样本秩涨落的理论预期一致。
+独立的 FP16 重放实验采用相同的分窗方式，结果见表~\ref{tab:11}。温度在第三个窗口达到 53.49 \ensuremath{^\circ\mathrm{C}}，末窗为 51.72 \ensuremath{^\circ\mathrm{C}}。在这一温度范围内，FP16 的 P99 相对首窗的最大偏移为 1.76\%，未观察到时延随运行时间持续上升。板端未提供可用的频率读数，INT8 运行也未同步采集温度和功率，因此无法由时延反推工作频率。两次重放使用不同的模型运行配置，绝对时延只用于各自的跨窗比较。
 
-\begin{figure}
+\begin{table}[!htbp]\centering\small
+\caption{两次独立连续重放的时延和遥测结果}\label{tab:11}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrr@{}}\toprule
+统计量 & INT8 & FP16\\\midrule
+窗均时延的均值与标准差（ms） & 33.602 \ensuremath{\pm} 0.015 & 27.694 \ensuremath{\pm} 0.082\\
+窗均时延的变异系数 & 0.043\% & 0.295\%\\
+P99 范围（ms） & 34.390–34.626 & 28.160–28.664\\
+P99 相对本窗均值的增幅，平均值（最大值） & 2.58\%（3.07\%） & 2.17\%（2.71\%）\\
+P99 相对首窗的最大偏移 & 0.69\% & 1.76\%\\
+窗均温度（\ensuremath{^\circ\mathrm{C}}） & 未采集 & 51.72–53.49\\
+窗均功率（W） & 未采集 & 8.84–8.90\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+在统一的板端模型基准测试中，FP16 和 INT8 各预热 10 次后计时 200 次，平均推理时延分别为 45.50 和 34.68 ms，INT8 的推理加速比为 1.31。模型输出交给后处理时，后续计算还取决于每幅图像有多少格点越阈。为考察这一负载，我们在 SSDD 的 232 幅图像上离线读取板端输出，保留每幅图像所有尺度的 8\,400 个格点，包括目标和补边。QCert 的全局模式在全部图像的分数上取一次 0.999 分位数，逐图模式在每幅图像上分别取该分位数。将严格高于阈值的格点数记为 $N$，候选占比为 $c=N/8400$。这里的全局阈值由测试集事后估计，两种模式均在参与估计的分数上计数，因而 $c$ 与独立背景位置上的虚警率有不同的统计含义。
+
+为比较不同纹理下的候选数，我们提取全图灰度变异系数、由该系数估计的 Weibull 形状参数，以及 $32\times32$ 像素块内灰度变异系数的中位数。对三项特征取对数并标准化后，用 $k$ 均值聚类得到低、中、高纹理三组，分别有 23、174 和 35 幅图像。分组依据是图像统计量，缺少同步的风速或海况等级观测。表~\ref{tab:12} 的候选数 P90 取自高纹理组，其余各列汇总全体图像。
+
+\begin{table}[!htbp]\centering\small
+\caption{高纹理组候选数的第 90 百分位、主机比较耗时与全样本时延和能耗估计}\label{tab:12}
+\setlength{\tabcolsep}{3.8pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrrrrr@{}}\toprule
+配置 & 候选 P90 & 比较 (ms) & 均值 (ms) & P99 (ms) & P99/均值 & 平均 $c$ & J/连通域\\\midrule
+FP16 全局 & 42.0 & 0.0238 & 45.525 & 45.538 & 1.00028 & $1.000\times10^{-3}$ & 0.332\\
+FP16 逐图 & 9.0 & 0.0239 & 45.525 & 45.533 & 1.00018 & $1.071\times10^{-3}$ & 0.333\\
+INT8 全局 & 44.4 & 0.0244 & 34.705 & 34.712 & 1.00020 & $0.999\times10^{-3}$ & 0.220\\
+INT8 逐图 & 9.0 & 0.0242 & 34.705 & 34.710 & 1.00014 & $1.071\times10^{-3}$ & 0.239\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+主机对预先编码的 8\,400 个位置执行整数比较，每幅图像重复 20 次取中位数，再对各图的中位数汇总。表~\ref{tab:12} 中的时延估计将各图的比较耗时加到同一精度下固定的模型平均时延上。这样得到的 P99 只包含主机比较耗时的变化，未计入板端推理的逐帧波动、局部统计量计算、分位数估计、数据传输和 NMS。能耗估计按 9.31 W 恒定功率乘以估计平均时延，再除以 $80\times80$ 的 P3 层上平均每图的八邻接候选连通域数。一个连通域可能合并多艘船的响应，也可能完全来自背景，因而不能据此估计检出一艘船的实际能耗。
+
+在高纹理组中，FP16 和 INT8 全局模式的候选数 P90 分别为逐图模式的 4.67 倍和 4.93 倍。两种精度下，全局与逐图模式的单位连通域估计能耗之比分别为 0.997 和 0.921。两者方向不同，原因在于前者只描述高纹理图像中负载较重的一端，后者还受所有图像上连通域数量的影响。为观察同一阈值对不同图像的影响，表~\ref{tab:13} 将每幅图像的候选占比除以 $\alpha=10^{-3}$。全局模式下，INT8 的平均候选占比接近 $\alpha$，同时有 31.0\% 的图像低于 $\alpha/2$，有 11.6\% 的图像超过 $2\alpha$。在高纹理组，超过 $2\alpha$ 的比例升至 25.7\%。
+
+\begin{table}[!htbp]\centering\small
+\caption{各精度下逐图候选占比的分布与超过指定水平的图像比例}\label{tab:13}
+\setlength{\tabcolsep}{3.8pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrrrrr@{}}\toprule
+配置 & 图像组 & $c/\alpha$ 中位数 & P90 & 最大值 & $c>2\alpha$ & $c>5\alpha$ & $c<\alpha/2$\\\midrule
+FP16 全局 & 全部 232 幅 & 0.83 & 1.90 & 7.26 & 9.9\% & 1.7\% & 29.3\%\\
+FP16 全局 & 高纹理 35 幅 & 0.95 & 5.00 & 7.26 & 17.1\% & 11.4\% & 22.9\%\\
+INT8 全局 & 全部 232 幅 & 0.71 & 2.25 & 7.86 & 11.6\% & 1.7\% & 31.0\%\\
+INT8 全局 & 高纹理 35 幅 & 0.95 & 5.29 & 7.86 & 25.7\% & 11.4\% & 25.7\%\\
+FP16、INT8 逐图 & 全部及高纹理组 & 1.07 & 1.07 & 1.07 & 0 & 0 & 0\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+采用线性插值估计分位数并严格比较时，逐图模式每幅图像最多保留 $\lceil8399\times0.001\rceil=9$ 个候选。两种精度下各有 231 幅图像保留 9 个候选，另有一幅因分数并列只保留 8 个，对应的 $c/\alpha$ 约为 0.95。逐图取阈值使 FP16 的候选总数从 1\,948 增至 2\,087，INT8 从 1\,946 增至 2\,087。可见，P90 下降的同时，一部分原本候选较少的图像获得了更多候选。
+
+\begin{table}[!htbp]\centering\small
+\caption{INT8 模型在不同纹理与目标密度下的候选数和标注框覆盖情况}\label{tab:14}
+\setlength{\tabcolsep}{3.8pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrrrr@{}}\toprule
+分组 & 图像数 & 标注框数 & 全局 P90 & 逐图 P90 & 全局覆盖框数 & 逐图覆盖框数\\\midrule
+全部 & 232 & 546 & 18.9 & 9 & 415 & 399\\
+低纹理 & 23 & 29 & 9.6 & 9 & 29 & 27\\
+中纹理 & 174 & 355 & 15.7 & 9 & 262 & 277\\
+高纹理 & 35 & 162 & 44.4 & 9 & 124 & 95\\
+每图至多 9 艘 & 225 & 441 & 16.6 & 9 & 350 & 359\\
+每图超过 9 艘 & 7 & 105 & 64.8 & 9 & 65 & 40\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+当至少一个候选中心落入原始标注框时，记该框得到覆盖。表~\ref{tab:14} 的最后两行按每图目标数重新分组。INT8 在 225 幅至多有 9 艘船的图像上多覆盖了 9 个框，在另外 7 幅密集图像上却少覆盖 25 个框。多尺度格点可以同时响应同一艘船，即使保留 9 个候选也无法保证覆盖 9 个不同目标。逐框配对后发现，INT8 逐图模式新增 52 个覆盖框，同时失去原有的 68 个覆盖框。FP16 的覆盖框总数则由 382 增至 389。由此可见，限制单幅图像的候选上限会改变候选在不同图像和目标间的分配，实际代价取决于模型精度和场景内的目标密度。
+
+\FloatBarrier\needspace{5\baselineskip}
+\subsection{背景虚警率与目标检测性能}
+
+限制每图候选数后，哪些候选落在背景上，仍取决于目标和杂波的相对响应。为单独测量 QCert 离线判决的背景虚警率，我们在 640 像素输入坐标系中去除补边，并从背景中排除向外扩展 8 像素的标注框。将有效区域按边长 64 像素分块，以图像按文件名排序后的序号为随机种子，把各图的背景块等分为互斥的标定集和测量集。全局模式汇集所有图像的标定块，逐图模式只使用本图的标定块。每种模型精度均在各自的输出概率上估计阈值，不涉及跨精度复用阈值码。
+
+这一划分得到 648\,865 个背景测量位置，数量与逐图迁移实验的差异来自分块时使用的随机种子。将其中严格越阈的位置数除以总位置数得到 $P_{\mathrm{fa}}$，再以 $\rho=P_{\mathrm{fa}}/\alpha$ 表示相对名义值的偏离。框命中率 $P_d$ 仍按全部 546 个原始标注框计算，只有确定背景区域时才外扩标注框。
+
+\begin{table}[!htbp]\centering\small
+\caption{SSDD 两档工作点的框命中率及实测虚警率与名义值之比}\label{tab:15}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrr@{}}\toprule
+方法 & $P_d$（$10^{-3}$） & $\rho$（$10^{-3}$） & $P_d$（$10^{-4}$） & $\rho$（$10^{-4}$）\\\midrule
+像素域 CA-CFAR 默认配置 & 0.1392 & 0.050 & 0.0751 & 0.074\\
+像素域 CA-CFAR 网格择优 & 0.4982 & 1.394 & 0.3681 & 0.308\\
+YOLO11n FP16 全局 & 0.9945 & 0.983 & 0.9835 & 0.848\\
+YOLO11n INT8 全局 & 0.9945 & 0.925 & 0.9799 & 0.848\\
+YOLO11n FP16 逐图 & 0.9890 & 2.076 & 0.9872 & 10.803\\
+YOLO11n INT8 逐图 & 0.9872 & 2.084 & 0.9853 & 10.095\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+在 $\alpha=10^{-3}$ 下，表~\ref{tab:15} 中 FP16 与 INT8 全局模式各命中 543 个框，分别有 638 和 600 个背景位置越阈。逐图模式分别命中 540 和 539 个框，背景越阈数增至 1\,347 和 1\,352。固定已估计的阈值，以整幅图像为单位重采样 2\,000 次，FP16 全局与逐图模式下 $P_d$ 的 95\% 自举区间分别为 $[0.9859,1.0000]$ 和 $[0.9736,1.0000]$，INT8 分别为 $[0.9863,1.0000]$ 和 $[0.9680,1.0000]$。尽管两种模式的框命中数只差三至四个，INT8 下逐图虚警率超过 $2\alpha$ 的图像却从全局模式的 32 幅增至 80 幅。
+
+当 $\alpha$ 收紧至 $10^{-4}$ 时，INT8 全局模式的背景越阈数降至 55，逐图模式仍有 655 个。两个工作点下，INT8 全局模式的 $\rho$ 的 95\% 自举区间分别为 $[0.646,1.232]$ 和 $[0.314,1.462]$，逐图模式分别为 $[1.704,2.494]$ 和 $[7.364,13.347]$。单图测量块数的最小值为 20，中位数为 40，测量格点数中位数为 2\,771.5。以这一规模估算，每多一次越阈，单图虚警率约增加 $3.61\times10^{-4}$，已超过较低一档名义值。标定端同样受有限样本约束。例如，图像 000739 有 2\,660 个标定位置，估计 0.9999 分位数时仅由最大值和次大值决定插值结果。一个强散射点就可能改变整幅图像的阈值。
+
+\begin{table}[!htbp]\centering\small
+\caption{SSDD 上逐图与全局标定的差异及原检测器的板端基准}\label{tab:16}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrr@{}}\toprule
+统计量 & FP16 & INT8\\\midrule
+$10^{-3}$ 下逐图与全局的 $P_d$ 之差 & \ensuremath{-}0.0055 & \ensuremath{-}0.0073\\
+$10^{-3}$ 下逐图 $P_{\mathrm{fa}}$ 相对 FP16 的比值 & 1.0000 & 1.0037\\
+$10^{-3}$ 下全局 $P_{\mathrm{fa}}$ 相对 FP16 的比值 & 1.0000 & 0.9404\\
+$10^{-4}$ 下全局背景越阈数 & 55 & 55\\
+$10^{-4}$ 下逐图背景越阈数 & 701 & 655\\
+原检测器 $\mathrm{mAP}_{50}$（\%） & 98.27 & 97.98\\
+$\mathrm{mAP}_{50}$ 相对 FP16 的变化（百分点） & 0 & \ensuremath{-}0.29\\
+模型推理时延（ms） & 45.50 & 34.68\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+FP16 与 INT8 的全局阈值在 $\alpha=10^{-4}$ 时具有相同的背景越阈数，命中的目标却不同（表~\ref{tab:16}）。按输入坐标下标注框的等效边长 $\sqrt{wh}$ 分组，小于 16 像素、16 至不足 32 像素以及至少 32 像素的目标分别有 61、202 和 283 个。较宽松的工作点下，两种精度各组均命中 58、202 和 283 个目标。收紧阈值后，FP16 分别命中 58、198 和 281 个，INT8 分别命中 56、198 和 281 个。新增的两个漏检均来自密集船群图像 001111。两框内的最大概率在 FP16 下为 0.312 和 0.309，高于阈值 0.210。量化后两处峰值降至 0.073 和 0.124，即使阈值随之降至 0.160，两者仍未越阈。这两个目标集中在同一幅图像中，尚不足以估计所有小目标的平均损失。
+
+像素域的单元平均恒虚警率检测器（CA-CFAR）采用指数、瑞利和对数高斯三种背景模型，保护窗宽取 0、1、2、4、6 像素，参考窗宽取 2、4、8、16、32 像素，共 75 种组合。默认配置采用指数模型，保护窗和参考窗宽分别为 2 和 8 像素。在各档实测像素虚警率不高于 $2\alpha$ 的组合中，按同一测试集上的框命中率择优。SSDD 上，较宽松的工作点选中瑞利模型及 6、8 像素的窗口，命中 272 个框。较严格的工作点选中指数模型及 6、32 像素的窗口，命中 201 个框。该选择使用了测试集标注，像素和检测头格点的采样密度也有差异，因此相同的名义虚警率并不意味着相同的每图告警数。
+
+在这两档工作点上，若只比较框命中率，INT8 全局与逐图标定的差距都不到一个百分点。将同一组结果按相对虚警率排列，逐图标定的偏离随名义值收紧而扩大（图~\ref{fig:20}）。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.25 块抽样 keep 比扫描（真实 232 图，reps=10，α=10\^{}-3）：(a) P\_fa vs keep；(b) 契约误差 err=\textbar log10(P\_fa/α)\textbar{} vs 有效测量块数 n\_eff。}]{sample_ablation_keep.png}
-\caption*{Fig.25 块抽样 keep 比扫描（真实 232
-图，reps=10，α=10\^{}-3）：(a) P\_fa vs keep；(b) 契约误差
-err=\textbar log10(P\_fa/α)\textbar{} vs 有效测量块数 n\_eff。}
+\includegraphics[width=1\linewidth,height=.335\textheight,keepaspectratio]{comparison_ssdd.pdf}
+\caption{SSDD 上的框命中率与虚警率比值。INT8 在背景格点上计数，CA-CFAR 在有效背景像素上计数。右图竖虚线表示实测虚警率等于名义值。}\label{fig:20}
 \end{figure}
 
-\textbf{Table 10b　E9 标定样本量（真实）}
+为比较检测器本身的定位性能，我们按 SSDD 的 835、93、232 幅训练、验证和测试图像划分，分别从预训练权重微调五种模型。输入边长为 640 像素，批量大小为 8，随机种子为 0，使用相同的数据增强和自动混合精度训练。训练上限为 100 轮，RT-DETR-L 在第 75 轮提前停止，各模型均取验证集上表现最好的权重。表~\ref{tab:17} 中前五行来自相同测试集上的原始检测协议，末两行来自昇腾板端离线模型的预测框评估，未对格点阈值判决后的候选重新计算 mAP。
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}lll@{}}
-\toprule\noalign{}
-n & 相对误差 mean & std \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-16 & 0.0886 & 0.0810 \\
-64 & 0.0802 & 0.0573 \\
-128 & \textbf{0.0757} & 0.0618 \\
-200 & 0.1510 & 0.1291 \\
-\end{longtable}
-}
+\begin{table}[!htbp]\centering\small
+\caption{SSDD 相同划分下的检测框精度、模型规模与计算量}\label{tab:17}
+\setlength{\tabcolsep}{3.8pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrrrr@{}}\toprule
+模型 & $\mathrm{mAP}_{50}$（\%） & $\mathrm{mAP}_{50:95}$（\%） & 精确率（\%） & 召回率（\%） & 参数量（M） & GFLOPs\\\midrule
+YOLOv8n & 98.57 & 70.20 & 95.93 & 95.24 & 3.14 & 8.75\\
+YOLOv10n & 98.45 & 70.13 & 97.04 & 93.77 & 2.74 & 8.59\\
+YOLO12n & 98.58 & 69.62 & 93.71 & 95.42 & 2.58 & 7.53\\
+RT-DETR-L & 96.13 & 68.14 & 92.86 & 89.01 & 32.81 & 109.89\\
+YOLO11n & 98.62 & 71.94 & 97.54 & 94.36 & 2.60 & 6.57\\
+YOLO11n 板端 FP16 & 98.27 & — & — & — & 2.60 & 6.57\\
+YOLO11n 板端 INT8 & 97.98 & — & — & — & 2.60 & 6.57\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
 
-\begin{quote}
-注：n=200
-误差反升系块抽样边界效应------标定场景数接近全量时，抽样块与测量块的重叠方差增大（底稿记录）；本文据此取
-n=128 为标定规模。
-\end{quote}
+四种轻量 YOLO 模型的 $\mathrm{mAP}_{50}$ 介于 98.45\% 和 98.62\% 之间，最大差距仅为 0.17 个百分点。在 IoU 阈值从 0.50 到 0.95 的平均精度上，YOLO11n 达到 71.94\%，且所需计算量为 6.57 GFLOPs，在五种模型中最低。结合这两项结果，我们选择 YOLO11n 作为量化载体。相同板端链路下，INT8 的 $\mathrm{mAP}_{50}$ 比 FP16 低 0.29 个百分点。桌面推理和板端执行使用不同实现，二者之间的差距还包含模型转换和推理后端的影响。
 
-Fig.26 给出该扫描的误差-带（mean±std，reps=10）：n=128
-处于误差平台的最低段，n=200 的反升清晰可见，n=16--128
-段样本量收益递减------为''标定集 128 图''的工程选择提供曲线依据。
+同一检测器在不同推理环境下也会出现精度差异。图~\ref{fig:21} 将五种检测器的主机结果与 YOLO11n 的两种板端实现分开列出。板端 INT8 的平均推理时延比 FP16 短 10.82 ms，这一差值只计模型推理。
 
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.26 标定样本量扫描（真实，reps=10）：契约误差 err=\textbar log10(P\_fa/α)\textbar（mean±std）vs 标定场景数 n∈\{16, 64, 128, 200\}；n=128 为平台最低段，n=200 因块抽样边界效应反升。}]{sample_ablation_ncal.png}
-\caption*{Fig.26 标定样本量扫描（真实，reps=10）：契约误差
-err=\textbar log10(P\_fa/α)\textbar（mean±std）vs 标定场景数 n∈\{16, 64,
-128, 200\}；n=128 为平台最低段，n=200 因块抽样边界效应反升。}
+\includegraphics[width=1\linewidth,height=.335\textheight,keepaspectratio]{comparison_models.pdf}
+\caption{SSDD 同划分下的检测精度与板端推理时延。左图比较五种检测器，中图和右图分别比较 YOLO11n 在两种精度下的平均精度和推理时延。}\label{fig:21}
 \end{figure}
 
-\textbf{Table 10c　E9 逐场景 vs 全局标定（真实）}
+\begin{table}[!htbp]\centering\small
+\caption{不同检测器输出概率上的离线框命中率与背景虚警率}\label{tab:18}
+\setlength{\tabcolsep}{3.8pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrrr@{}}\toprule
+检测器 & 标定 & $P_d$（$10^{-3}$） & $P_{\mathrm{fa}}$（$10^{-3}$） & $P_d$（$10^{-4}$） & $P_{\mathrm{fa}}$（$10^{-4}$）\\\midrule
+YOLO11n INT8 & 逐图 & 0.9872 & $2.084\times10^{-3}$ & 0.9853 & $1.009\times10^{-3}$\\
+YOLO11n INT8 & 全局 & 0.9945 & $9.247\times10^{-4}$ & 0.9799 & $8.476\times10^{-5}$\\
+YOLOv8n 浮点 & 逐图 & 0.9890 & $2.315\times10^{-3}$ & 0.9762 & $1.171\times10^{-3}$\\
+YOLOv8n 浮点 & 全局 & 0.9908 & $8.615\times10^{-4}$ & 0.9799 & $1.156\times10^{-4}$\\
+YOLO12n 浮点 & 逐图 & 0.9744 & $2.332\times10^{-3}$ & 0.9670 & $1.048\times10^{-3}$\\
+YOLO12n 浮点 & 全局 & 0.9945 & $9.247\times10^{-4}$ & 0.9744 & $1.063\times10^{-4}$\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-方案
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(P_{fa}\)
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(P_d\)（单元级汇总）
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-标定误差 err
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-期望精度口径采用
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-逐场景 & \(1.590{\times}10^{-3}\) & 0.1863 & 0.2014 & --- \\
-\textbf{全局} & \(\mathbf{1.043{\times}10^{-3}}\) & 0.1828 &
-\textbf{0.0185} & ✓ \\
-\end{longtable}
-}
+在 YOLOv8n 和 YOLO12n 的浮点分数上重复相同的背景分块和离线标定，仍能观察到较低名义虚警率下逐图阈值的偏离。表~\ref{tab:18} 中，两者在 $\alpha=10^{-4}$ 时的逐图 $P_{\mathrm{fa}}$ 均超过 $10^{-3}$，全局 $P_{\mathrm{fa}}$ 则分别为 $1.156\times10^{-4}$ 和 $1.063\times10^{-4}$。当 $\alpha=10^{-3}$ 时，逐图 $P_d$ 的 95\% 自举区间分别为 $[0.9772,0.9982]$ 和 $[0.9506,0.9962]$。由于模型架构与计算精度同时变化，这组结果主要用于考察不同输出分布对标定方式的响应。
 
-\begin{quote}
-注：本表 \(P_d\) 为杂波/目标单元级汇总口径，与 Table 9 的框级
-\(P_d\)（0.99）不可直接比较。 注：全局行 err=0.0185 dex（相对偏差仅
-4.3\%）\textbf{低于 §3.1.1 的有限样本噪声底}，系 λ
-与测量在同一杂波池上标定（in-sample）所致的乐观偏差，应视为标定分辨率（整数分位数
-B=4096）下的\textbf{下界}而非泛化精度；逐场景行 err 含跨场景泛化误差故大
-10×。
-\end{quote}
-
-→ \textbf{期望精度口径下全局模式占优}（err 低 10×，\(P_d\) 仅差
-0.0035），本文全局模式（式
-3.2a）采用之。但这不是对逐场景模式的否定：逐场景模式以 err 0.201
-为代价换取\textbf{条件误警率均衡与候选负载恒定}------E7 的 4.7--4.9×
-负载抑制正来源于此。二者是 §3.1.1
-定义的两个合法运行点，按部署瓶颈（期望精度 vs
-负载/尾时延）二选一，不可读作''同一配置同时取得两个数字''。
-
-\textbf{Table 10d　E9 合成项（items 1/2/8）}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 2\tabcolsep) * \real{0.5000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 2\tabcolsep) * \real{0.5000}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-项
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-关键结果
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-除法消除 divfree & \(P_{fa}\) 漂移 0.0140 dex，判决不一致率
-\(1.69{\times}10^{-3}\) → \textbf{有效} \\
-零量化 zquant & 漂移 0.0124 dex → 有效 \\
-桶数 \(B\)=4096 & \(\alpha\) 误差 0.084 dex，\(\lambda\) 误差
-\(|\Delta z|=0.0059\) → \textbf{达标} \\
-标度指数 round / floor & 2.055 / 1.268（round 更符合
-\(\varepsilon^2\)） \\
-\end{longtable}
-}
-
-\begin{quote}
-注：items 1/2 依赖 \(\mu/\sigma\) 结构留合成版；items 6/7 展开见 Table
-10e/10f。
-\end{quote}
-
-\textbf{Table 10e　E9 分数归一化 h0 消融（item 6，合成，SSDD 232）}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}lll@{}}
-\toprule\noalign{}
-设置 & \(R\)（INT8/FP32） & \(P_d@10^{-3}\)（INT8） \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-\(z=(s-\mu)/\sigma\)（含 \(h_0\)） & 1.033 & 0.582 \\
-原始分数 \(s\)（去 \(h_0\)） & 0.917 & 0.178 \\
-\end{longtable}
-}
-
-\begin{quote}
-注：去掉归一化后 \(R\) 漂离 1 达 8.3\%，INT8 与 FP32
-的判决统计量跨配置不再可比------阈值搬运（E5）的前提失效；\(P_d\) 崩塌
-3.3×（−69\%）。归一化是式 (3.2a) 前提 \(h_0\) 成立的消融证据。
-\end{quote}
-
-\textbf{Table 10f　E9 校准集分层消融（item 7，合成，压测集）}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 8\tabcolsep) * \real{0.2000}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-校准集构成
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(s\) 饱和率（压测集均值）
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(P_{fa}\) FP32
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(P_{fa}\) INT8
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-\(R\)（INT8/FP32）
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-分层（三海况） & \textbf{0.5\%} & \(1.00{\times}10^{-3}\) &
-\(8.8{\times}10^{-4}\) & 0.881 \\
-只取平静 & 9.0\% & \(1.00{\times}10^{-3}\) & \(2.7{\times}10^{-4}\) &
-0.267 \\
-\end{longtable}
-}
-
-\begin{quote}
-注：只用平静海况校准时阈值对粗糙海况欠覆盖------饱和率升至 9.0\%（触碰
-E2 饱和机理）、INT8 \(P_{fa}\) 塌至 0.27\(\alpha\)（过度保守，\(P_d\)
-受损）；分层校准在两类压测下均保持覆盖。本文 calmA/roughB
-双校准集设计即源于此。item 7 系 E2
-阴性背景下的降权证据，但其结论直接指导校准集构成选择。
-\end{quote}
-
-Fig.27--28 补充方法核心设计的消融曲线（数据见 Table
-10e/10f）。\textbf{Fig.27(a)（分数归一化 h0）}：去掉
-\(z=(s-\mu)/\sigma\) 归一化、直接在原始分数 \(s\)
-上标定阈值时，跨配置比值 \(R\) 从 1.033 漂移至 0.917，且 \(P_d@10^{-3}\)
-从 0.582 崩塌至 0.178（合成，SSDD
-232）------归一化使判决统计量跨配置/跨场景可比，是阈值搬运前提的消融证据。\textbf{Fig.27(b)（校准集分层）}：只取平静海况校准使压测集饱和率升至
-9.0\%、INT8 \(P_{fa}\) 塌至
-0.27\(\alpha\)，分层（三海况）两端保持覆盖------calmA/roughB
-双校准集设计的直接依据。\textbf{Fig.28（标度与取整方向）}：(a)
-\(|\Delta\ln P_{fa}|\) 对 \(\varepsilon_\sigma\) 的 log-log 拟合，斜率
-\(\approx2\) 印证式 (3.19) 的 \(\sigma\) 项二次主导；(b) round 与 floor
-两种取整方向的 \(\Delta\ln P_{fa}\) 对照，round（2.055）更贴近
-\(\varepsilon^2\) 标度。
-
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.27 方法核心设计消融（合成，SSDD 232）：(a) 分数归一化 h0------z=(s−μ)/σ vs 原始分数 s 直接阈值，R：1.033 vs 0.917，P\_d@α=1e-3：0.582 vs 0.178（3.3×）；(b) 校准集分层------分层（三海况）vs 只取平静，饱和率：0.5\% vs 9.0\%，R：0.881 vs 0.267。}]{sample_ablation_h0.png}
-\caption*{Fig.27 方法核心设计消融（合成，SSDD 232）：(a) 分数归一化
-h0------z=(s−μ)/σ vs 原始分数 s 直接阈值，R：1.033 vs
-0.917，P\_d@α=1e-3：0.582 vs 0.178（3.3×）；(b)
-校准集分层------分层（三海况）vs 只取平静，饱和率：0.5\% vs
-9.0\%，R：0.881 vs 0.267。}
+\includegraphics[width=1\linewidth,height=.43\textheight,keepaspectratio]{fig37_sota_sar.png}
+\caption{SSDD 中密集船群、小目标、近岸、单船与多模型分歧样例}\label{fig:22}
 \end{figure}
 
-\begin{figure}
+图~\ref{fig:22} 的前四行依次对应图像 001111、001149、001039 和 001119。第一列给出标注，随后五列展示置信度阈值为 0.25、NMS 的 IoU 阈值为 0.45 时各模型的预测框，并按 IoU 不低于 0.50 的规则匹配目标。最后一列在低对比度校准的 INT8 概率图上按 $\alpha=10^{-3}$ 逐图取阈值，为显示船位附近的响应，将标注框外扩 8 像素后统计覆盖数，并计数有效图像内落在全部外扩框之外的格点。前四幅图中这样的格点分别有 5、14、3 和 4 个。该图采用的外扩框比表~\ref{tab:15} 中的命中区域更宽，框外格点数也与经过 NMS 的误检框数不同。
+
+最后一行 001091 按五个检测器合计误检和漏检数与末列未覆盖框和框外格点数之差最大选取。五个检测器合计出现 29 个误检框和 17 个漏检目标，末列覆盖 13 个外扩框并有 2 个框外格点。该例展示了近岸场景中检测框与格点响应的空间差异，选样方式和计数单位均不支持将两列的差额解释为平均误检降幅。
+
+为检验标定方式对数据集的依赖，我们在 HRSID \cite{r2} 的 $800\times800$ 像素切片上独立训练 YOLO11n。本地划分包含 3\,922 幅训练图、561 幅验证图和 1\,121 幅测试图。去除一幅与训练图像像素完全重复的测试切片后，余下 1\,120 幅图像和 3\,577 个标注框。沿用 SSDD 的训练设置，原检测器的 $\mathrm{mAP}_{50}$ 和 $\mathrm{mAP}_{50:95}$ 分别为 90.60\% 和 62.37\%。主机端 ONNX Runtime 分别导出 FP32 和静态量化 INT8 模型在 NMS 前的输出。量化校准使用训练集，只量化卷积与矩阵乘法类算子，解码头保留浮点计算。沿用相同的保护区和分块方案，共得到 4\,626\,454 个背景测量位置。
+
+\begin{table}[!htbp]\centering\small
+\caption{HRSID 上像素域检测和模型输出概率独立标定的结果}\label{tab:19}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrr@{}}\toprule
+方法 & $P_d$（$10^{-3}$） & $\rho$（$10^{-3}$） & $P_d$（$10^{-4}$） & $\rho$（$10^{-4}$）\\\midrule
+像素域 CA-CFAR 默认配置 & 0.1487 & 0.028 & 0.0375 & 0.040\\
+像素域 CA-CFAR 网格择优 & 0.7744 & 1.353 & 0.4361 & 0.211\\
+YOLO11n FP32 全局 & 0.9807 & 1.098 & 0.9133 & 0.990\\
+YOLO11n INT8 全局 & 0.9804 & 1.015 & 0.9105 & 0.901\\
+YOLO11n FP32 逐图 & 0.9385 & 1.912 & 0.8820 & 8.142\\
+YOLO11n INT8 逐图 & 0.9307 & 1.593 & 0.8711 & 6.500\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+在 HRSID 的 3\,577 个标注框中，INT8 全局模式在两个工作点分别命中 3\,507 和 3\,257 个框（表~\ref{tab:19}），$\rho$ 的 95\% 自举区间分别为 $[0.862,1.186]$ 和 $[0.669,1.144]$。逐图模式在 $\alpha=10^{-3}$ 时的 $\rho$ 为 1.593，95\% 区间为 $[1.494,1.692]$，框命中率为 0.9307，95\% 区间为 $[0.909,0.951]$。每幅图像平均约有 4\,131 个背景测量位置，单次越阈对应的虚警率增量仍有约 $2.4\times10^{-4}$。当名义值降至 $10^{-4}$ 时，逐图模式的汇总虚警率达到名义值的 6.500 倍。
+
+像素域 CA-CFAR 在两个工作点分别选中瑞利模型与 4、8 像素的窗口，以及指数模型与 6、32 像素的窗口，命中 2\,770 和 1\,560 个框。与 SSDD 相比，像素域检测在这一数据集上获得了更高的框命中率。两套数据中，汇集背景块估计阈值都使低虚警率下的汇总结果更接近名义值。HRSID 上模型经过独立训练与标定，相关结果只反映主机端概率输出的统计性质，尚不能说明板端时延或跨数据集复用阈值的效果。
+
+\FloatBarrier\needspace{5\baselineskip}
+\subsection{标定样本量与整数判决的敏感性}
+
+小样本估计尾部分位数时，减少单幅图像内的背景块数与减少可供汇集的图像数会产生不同影响。我们在 SSDD 的 232 幅 FP16 分数图上分别改变这两个量，以 $e=\lvert\log_{10}(P_{\mathrm{fa}}/\alpha)\rvert$ 衡量实测虚警率与名义值的偏离，$\alpha=10^{-3}$。本组实验在完整输入网格上分块，排除目标及其保护区，保留补边区域。与表~\ref{tab:15} 相比，背景位置集合有所变化，因此各组误差在相同的分块规则下比较。
+
+\begin{table}[!htbp]\centering\small
+\caption{单图背景块抽样比例对逐图标定的影响}\label{tab:20}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrr@{}}\toprule
+设定抽样比例 & $P_{\mathrm{fa}}$ & $e$（dex） & 平均测量块数\\\midrule
+1.0 & $1.590\times10^{-3}$ & 0.201 & 49.8\\
+0.25 & $1.769\times10^{-3}$ & 0.248 & 24.9\\
+0.125 & $2.372\times10^{-3}$ & 0.375 & 12.0\\
+0.0625 & $4.717\times10^{-3}$ & 0.674 & 6.0\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+为避免一个背景块同时参与标定和测量，两组各自最多取可用块的一半。因此表~\ref{tab:20} 中抽样比例设为 1.0 时，实际使用全部可分配的块，标定集和测量集各占约一半。每图平均测量块数从 49.8 减至 6.0 后，汇总虚警率约为原来的 2.97 倍。块数在这里反映空间取样范围，块间的相关性仍然存在。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=11cm,height=\textheight,keepaspectratio,alt={Fig.28 σ 量化标度与取整方向（E4/E9 item8，合成 gauss）：(a) \textbar Δln P\_fa\textbar{} vs ε\_σ 的 log-log 拟合，斜率≈2；(b) round vs floor 取整方向的 Δln P\_fa 对照，round（指数 2.055）更符合 ε² 标度。}]{sample_ablation_scale.png}
-\caption*{Fig.28 σ 量化标度与取整方向（E4/E9 item8，合成 gauss）：(a)
-\textbar Δln P\_fa\textbar{} vs ε\_σ 的 log-log 拟合，斜率≈2；(b) round
-vs floor 取整方向的 Δln P\_fa 对照，round（指数 2.055）更符合 ε² 标度。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_ablation_keep.png}
+\caption{逐图标定下背景块抽样比例、测量块数与虚警率偏差}\label{fig:23}
 \end{figure}
 
-Fig.29 将上述四项消融的关键对照数字汇总为一张 1×4
-对比柱状图（各面板均以完整方法为参照）：\textbf{(a) 块抽样 keep
-比}------keep 从 1.0 降至 0.0625 时 \(P_{fa}\) 从
-\(1.59{\times}10^{-3}\) 单调抬升至 \(4.72{\times}10^{-3}\)（红色=偏离
-\(2\alpha\) 容差），柱顶白字标注有效块数 \(n_{\mathrm{eff}}\) 从 49.8
-压缩至 6.0------err 恶化与有限样本秩涨落同步；\textbf{(b)
-标定样本量}------\(n\in\{16,64,128,200\}\) 的契约误差 mean±std
-误差柱：n=128 处于平台最低段（0.0757），n=200 反升至 0.151、n=16 最差
-0.0886 但方差最大；\textbf{(c) 全局 vs 逐场景标定}------\(P_{fa}\)
-柱以契约误差入标签（0.201 vs 0.018）：逐场景重标定将 err
-压缩一个量级，但需目标域数据；完整方法（逐场景模式）与全局模式的差距即''免数据搬运''要付出的标定成本；\textbf{(d)
-校准集分层（合成）}------分层（三海况）INT8 \(P_{fa}\)
-\(8.83{\times}10^{-4}\) 紧贴 FP32 参考线
-\(1.00{\times}10^{-3}\)（\(R=0.881\)），只取平静海况则塌至
-\(2.68{\times}10^{-4}\)（\(R=0.267\)，过度保守）------校准集覆盖度直接决定跨场景守约性。
+随着标定块数减少，误差逐渐增大，其中后两档的变化更明显（图~\ref{fig:23}）。每图只有约 6 个标定块时，可供估计的格点约有 500 个，在名义值 $10^{-3}$ 下预期只有半个格点落入所考察的上尾。此时阈值由最靠前的几个次序统计量决定，对某个强散射点是否进入标定集尤其敏感。
 
-\begin{figure}
+\begin{table}[!htbp]\centering\small
+\caption{改变标定图像数量时整图留出误差的均值与标准差}\label{tab:21}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrr@{}}\toprule
+标定图像数 & 留出图像数 & $e$ 均值（dex） & $e$ 标准差（dex）\\\midrule
+16 & 216 & 0.0886 & 0.0810\\
+64 & 168 & 0.0802 & 0.0573\\
+128 & 104 & 0.0757 & 0.0618\\
+200 & 32 & 0.1510 & 0.1291\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+若允许跨图汇集背景样本，可以通过增加图像数来改善对尾部的估计。每次从 232 幅图像中无放回抽取 $n$ 幅，汇集这些图像的标定块估计一个全局阈值，再在余下图像的测量块上评估。每档重复 10 次（表~\ref{tab:21}）。将标定图像从 16 幅增加到 128 幅，平均误差由 0.0886 dex 降至 0.0757 dex，变化幅度小于各档重复抽样的标准差。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.29 消融配置 vs 完整方法对比汇总（1×4 面板，α=10\^{}-3，红色=超出 2α 容差）：(a) 块抽样 keep 比扫描（真实 232）P\_fa 柱 + n\_eff 白字；(b) 标定样本量 n∈\{16,64,128,200\} 误差柱（mean±std，reps=10）；(c) 全局（err 0.201）vs 逐场景（err 0.018）标定；(d) 校准集分层（合成）：分层 INT8 P\_fa 8.83e-4（R=0.881）贴 FP32 参考线，只取平静塌至 2.68e-4（R=0.267）。}]{sample_ablation_bar.png}
-\caption*{Fig.29 消融配置 vs 完整方法对比汇总（1×4
-面板，α=10\^{}-3，红色=超出 2α 容差）：(a) 块抽样 keep 比扫描（真实
-232）P\_fa 柱 + n\_eff 白字；(b) 标定样本量 n∈\{16,64,128,200\}
-误差柱（mean±std，reps=10）；(c) 全局（err 0.201）vs 逐场景（err
-0.018）标定；(d) 校准集分层（合成）：分层 INT8 P\_fa
-8.83e-4（R=0.881）贴 FP32 参考线，只取平静塌至 2.68e-4（R=0.267）。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_ablation_ncal.png}
+\caption{标定图像数变化时十次整图留出误差的均值与标准差}\label{fig:24}
 \end{figure}
 
-Fig.35 把 E9 消融中\textbf{最能支撑方法设计的三个对照}集中为一张 2×2
-对比图（数字与 Table 10c/10e/10f 同源）：\textbf{(a) 分数归一化
-\(h_0\)（item 6）}------含 \(h_0\)（\(z=(s-\mu)/\sigma\)）与去除
-\(h_0\)（原始分数 \(s\) 直接阈值）的 \(R\) 与 \(P_d@10^{-3}\)
-双柱并列：\(R\) 1.033 vs 0.917、\(P_d\) 0.582 vs
-0.178，两指标同向崩塌------归一化同时是''跨配置可比''（E5
-搬运前提）与''检测力''的必要件；\textbf{(b) 校准集分层（item
-7）双轴对照}------饱和率（左轴，紫）0.5\% vs 9.0\% 与 INT8
-\(P_{fa}\)（右轴，棕，\(\times10^{-4}\)）8.8 vs
-2.7：只取平静海况校准时饱和与过度保守（\(P_{fa}\) 塌至
-0.27\(\alpha\)）同时出现，饱和率与守约性并非独立症状而是同一覆盖度缺陷的两面；\textbf{(c)
-分层消融的 \(R\) 对比}------分层 0.881 落在 \(R=1\pm20\%\)
-契约带内、只取平静 0.267 远离带宽，\(\pm20\%\) 阴影带即 §4.1.4
-的验收容差；\textbf{(d) 全局 vs 逐场景标定误差（真实数据，item
-5）}------err 0.0185 vs 0.2014（log 轴）相差一个量级，0.05 dex
-参考线（有限样本噪声底）下全局模式的 in-sample 优势清晰可见（口径注见表
-10c），而 \(\Delta P_d\) 仅
-0.0035------精度优势不以牺牲检测力为代价。Fig.27--29
-给出各单项的曲线细节，Fig.35
-提供三项关键消融的并排总览，便于读者一图核对''每个设计选择拿掉后塌多少''。
+继续将标定集扩大到 200 幅图像时，误差均值和标准差却同时增加（图~\ref{fig:24}）。此时只剩 32 幅图像用于测量，少数高响应场景对汇总虚警率的影响随之增大。由于测量集随标定集大小一起变化，无法从这一组结果单独估计扩大标定集的效应。128 幅在本次扫描中取得最低平均误差，确定更普遍的标定规模还需固定独立的测量集。
 
-\begin{figure}
+\begin{table}[!htbp]\centering\small
+\caption{相同图像上采用互斥背景块的逐图和全局标定结果}\label{tab:22}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrr@{}}\toprule
+标定方式 & $P_{\mathrm{fa}}$ & 目标格点越阈率 & $e$（dex）\\\midrule
+逐图 & $1.590\times10^{-3}$ & 0.1863 & 0.2014\\
+全局 & $1.043\times10^{-3}$ & 0.1828 & 0.0185\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+为控制测量集变化的影响，我们固定各图的标定块和测量块，只改变标定块是否跨图汇集（表~\ref{tab:22}）。全局阈值的汇总虚警率比名义值高约 4.3\%，误差由 0.2014 dex 降至 0.0185 dex。与此同时，目标格点越阈率下降 0.0035。该比例按目标内的全部格点计数，面积较大的目标通常贡献更多格点，而框命中率为每个目标赋予相同权重。这里的标定和测量来自相同的一组图像，误差中没有包含更换整批图像时的场景差异。
+
+为了将经验分位数的抽样误差与整数计算引入的误差分开，我们在 48 个合成场景上保留原始分数 $s$、背景均值 $\mu$ 和尺度 $\sigma$，分别比较浮点标准化、三路分量量化后交叉相乘，以及先算出标准化分数 $z$ 再量化的结果。前 16 个场景用于确定量化范围。表~\ref{tab:23} 前两行报告相对浮点虚警率的绝对常用对数变化。表中差异计数汇总全图上与浮点判决不同的位置，再除以背景测量位置数，分子和分母覆盖的区域不同。
+
+\begin{table}[!htbp]\centering\small
+\caption{合成场景中整数运算、直方图分位数与尺度舍入的影响}\label{tab:23}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}ll@{}}\toprule
+设置 & 结果\\\midrule
+三路整数交叉相乘 & 虚警率变化 0.0140 dex，归一化差异计数 $1.69\times10^{-3}$\\
+先量化标准化分数 $z$ & 虚警率变化 0.0124 dex，归一化差异计数 $5.78\times10^{-4}$\\
+4\,096 桶直方图 & 相对名义值的误差 0.084 dex，阈值平均绝对误差 0.0059\\
+尺度取最近整数或向下取整 & 对数坐标下的拟合斜率分别为 2.055 和 1.268\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+为使分位数附近有足够样本比较桶宽，直方图实验单独取 $\alpha=10^{-2}$。使用 256、1\,024 和 4\,096 个桶时，相对于同一组整数分数精确排序的阈值平均绝对误差依次为 0.0174、0.0073 和 0.0059，以标准化分数为单位。精确排序本身相对名义虚警率的误差仍有 0.0775 dex，与 4\,096 桶时的 0.084 dex 接近。增加桶数能够改善阈值近似，对有限背景样本造成的偏差作用有限。
+
+\begin{table}[!htbp]\centering\small
+\caption{合成场景中局部标准化对背景与目标格点越阈率的影响}\label{tab:24}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrr@{}}\toprule
+分数 & 虚警率比值 $R$（INT8/FP32） & INT8 目标格点越阈率（$\alpha=10^{-3}$）\\\midrule
+$z=(s-\mu)/\sigma$ & 1.033 & 0.582\\
+原始分数 $s$ & 0.917 & 0.178\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+在同一批合成场景中，分别为原始分数与标准化分数估计阈值。表~\ref{tab:24} 中，局部标准化使 INT8 的目标格点越阈率从 0.178 提高到 0.582，约为原来的 3.3 倍，背景虚警率比值也更接近 1。这组数据生成时已知每个位置的背景参数。实际图像中的局部统计量需从邻域估计，同一邻域内的强目标可能抬高尺度估计，因此合成数据中的增幅不能直接用于预测真实图像的框命中率。
+
+\begin{table}[!htbp]\centering\small
+\caption{不同量化校准集在高对比度合成背景上的饱和率与虚警率}\label{tab:25}
+\setlength{\tabcolsep}{5pt}
+\begin{lrbox}{\qtable}\begin{tabular}{@{}lrrrr@{}}\toprule
+校准集构成 & 平均分数饱和率 & FP32 $P_{\mathrm{fa}}$ & INT8 $P_{\mathrm{fa}}$ & $R$（INT8/FP32）\\\midrule
+三类模拟海况分层取样 & 0.5\% & $1.00\times10^{-3}$ & $8.8\times10^{-4}$ & 0.881\\
+仅取模拟平静海面 & 9.0\% & $1.00\times10^{-3}$ & $2.7\times10^{-4}$ & 0.267\\
+\bottomrule\end{tabular}\end{lrbox}\qtprint
+\end{table}
+
+量化校准集决定各分量可表示的数值范围，背景标定块则用于估计判决阈值。为分离这两个过程，表~\ref{tab:25} 分别用 40 个分层取样的背景和 40 个平静背景确定量化范围，再在相同的 24 个模拟粗糙背景上比较两种设置。测试背景的对比度参数设为 3，均不含目标。只用平静背景校准时，饱和率升至 9.0\%，INT8 虚警率降至浮点结果的 26.7\%。这个变化反映了高分尾部受量化范围截断的影响，测试背景中没有可用于估计漏检率的目标。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.35 E9 消融关键对照汇总（2×2，数字与 Table 10c/10e/10f 同源）：(a) h0 归一化------R 1.033 vs 0.917、P\_d@1e-3 0.582 vs 0.178；(b) 校准集分层双轴------饱和率 0.5\% vs 9.0\%（左轴）、INT8 P\_fa 8.8e-4 vs 2.7e-4（右轴）；(c) R 对比------分层 0.881 在 ±20\% 契约带内、只取平静 0.267 塌出带宽；(d) 全局 vs 逐场景标定 err 0.0185 vs 0.2014（log 轴，真实数据，ΔP\_d=0.0035）。}]{fig32_ablation_summary.png}
-\caption*{Fig.35 E9 消融关键对照汇总（2×2，数字与 Table 10c/10e/10f
-同源）：(a) h0 归一化------R 1.033 vs 0.917、P\_d@1e-3 0.582 vs
-0.178；(b) 校准集分层双轴------饱和率 0.5\% vs 9.0\%（左轴）、INT8 P\_fa
-8.8e-4 vs 2.7e-4（右轴）；(c) R 对比------分层 0.881 在 ±20\%
-契约带内、只取平静 0.267 塌出带宽；(d) 全局 vs 逐场景标定 err 0.0185 vs
-0.2014（log 轴，真实数据，ΔP\_d=0.0035）。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_ablation_h0.png}
+\caption{合成场景中分数标准化和量化校准集构成对越阈结果的影响}\label{fig:25}
 \end{figure}
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
+局部标准化改变了目标响应相对背景的位置，校准集的组成则影响可表示的数值范围（图~\ref{fig:25}）。两组实验均观察到背景虚警率比值的变化，但只有前者同时包含目标。若仅观察到虚警率降低，还需结合分数饱和率与真实目标覆盖情况，才能区分背景抑制和强响应截断。
 
-\subsection{定性可视化与场景类型分析（远洋/近岸 /
-Fig.30--Fig.38）}\label{ux5b9aux6027ux53efux89c6ux5316ux4e0eux573aux666fux7c7bux578bux5206ux6790ux8fdcux6d0bux8fd1ux5cb8-fig.30fig.38}
-
-\textbf{动机与分类协议。} E7
-的负载解耦证据按海况分桶给出；本节补充第二个人工可判读的难度维度------\textbf{远洋（offshore）vs
-近岸（nearshore）}：近岸场景含海岸线与陆地，检测器分数图上出现大块强响应杂波，是误警与候选负载的另一压力源。本地
-SSDD 发布未保留官方 inshore/offshore
-标注，我们采用可复现的两步协议重新划分 232
-张测试图：①计算陆地各向异性分数
-coast\_score（图像行均值与列均值的标准差之和，陆地大块亮/暗结构产生强各向异性）；②按分数排序生成缩略拼版人工确认。TOP-40（coast\_score
-中位数 41.9）均含明显海岸线/陆地，rank 49--96 复核为开阔海面，故取
-TOP-40 为近岸、其余 192 张为远洋（划分资产
-\texttt{code/results/e7/e7\_scene\_type.csv}）。交叉核对：近岸集中于
-medium/rough 海况桶（4/36/0），远洋为 31/138/23，两维度（海况 ×
-场景类型）近似正交，可分别归因。
-
-\textbf{定性结果（Fig.30 / Fig.31）。} Fig.30 与 Fig.31
-分别给出近岸（001111/001091/001159）与远洋（000739/001149/001121）典型帧的检测框可视化（绿
-= GT，橙 = INT8 检出，上下两行分别为 calmA / roughB 校准集）：INT8
-在近岸陆地杂波下仍能检出主要目标，但可观察到校准集差异对近岸帧检出框的影响大于远洋帧------与
-E5 设置 1（换校准集搬运）的定量结论互为印证。
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.30 近岸（海岸线/陆地杂波）典型帧检测可视化：绿 = GT，橙 = INT8 检出；上/下两行分别为 calmA / roughB 校准集。}]{fig27_nearshore_gallery.png}
-
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.31 远洋（开阔海域）典型帧检测可视化，格式同 Fig.30。}]{fig28_offshore_gallery.png}
-\caption*{Fig.31 远洋（开阔海域）典型帧检测可视化，格式同 Fig.30。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{sample_ablation_scale.png}
+\caption{仅量化背景尺度时两种舍入规则下的虚警率变化}\label{fig:26}
 \end{figure}
 
-\textbf{分数图证据（Fig.32）。} Fig.32 将 P3 objectness 热力图（去
-letterbox 对齐，alpha
-混合）叠加于原始图像：近岸帧在陆地/海岸线区域出现大面积高响应，而船位响应与陆地响应幅值可比------这正是逐帧
-\(P_{fa}\)
-在近岸子集违约率更高的机理来源；远洋帧高响应区基本只出现在船位及其尾迹。
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.32 P3 objectness 热力图叠加底图（去 letterbox 对齐，alpha 混合）：近岸帧（左）陆地/海岸线区域大面积高响应，远洋帧（右）高响应区基本只出现在船位及尾迹。}]{fig29_scene_heatmap_overlay.png}
+根据式~\eqref{eq:11}，固定 $s$ 和 $\mu$ 后，分母的舍入方向会直接影响标准化分数。为比较两种舍入规则，我们仅量化 $\sigma$（图~\ref{fig:26}）。以尺度中位数为基准，令标称相对半步长 $\varepsilon_\sigma$ 依次取 0.02、0.05、0.10 和 0.20。对虚警率自然对数变化的绝对值与相对半步长作双对数拟合，最近整数舍入的斜率为 2.055，向下取整为 1.268。向下取整使分母系统性偏小，正的标准化分数随之增大。最近整数舍入既可能增大也可能减小分母，在这四档步长内，汇总误差随步长的变化接近平方关系。
 
-\textbf{定量复核（Fig.33 与 Table 8b 口径一致）。} Fig.33
-给出三面板证据：(a) 逐帧 \(P_{fa}/\alpha\)
-按场景类型着色------INT8-全局运行点在近岸子集 \(>2\alpha\) 违约率
-\textbf{20.0\%}（8/40），约为远洋子集
-\textbf{9.9\%}（19/192）的两倍，\(>5\alpha\) 分别为 2.5\%/1.6\%；(b)
-候选负载箱线------近岸 p90 = 20.5 vs 远洋 15.9（中位数 5 vs
-6，近岸尾部更重）；(c) 海况 × 场景类型构成。\textbf{QCert
-运行点在两个子集上均恒为 1.07\(\alpha\)、零违约}------把 §4.9
-的''海况耦合''证据扩展到''场景类型耦合''维度：无论难度来自海况还是陆地杂波，分位数校准阈值都保持契约，而全局阈值在两类压力下都出现尾部违约。
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.33 场景类型定量复核：(a) 逐帧 P\_\{\textbackslash rm fa\}/\textbackslash alpha 按远洋/近岸着色（INT8-全局，近岸 \textgreater2\textbackslash alpha 违约 20.0\% vs 远洋 9.9\%）；(b) 候选负载箱线（近岸 p90=20.5 vs 远洋 15.9）；(c) 海况 × 场景类型构成。QCert 在两个子集均恒 1.07\textbackslash alpha、零违约。}]{fig30_pfa_scene_type.png}
-
-\begin{quote}
-注：近岸/远洋划分系人工确认的可复现协议产物（非 SSDD 官方标注），样本量
-\(n_{nearshore}=40\)，\(>5\alpha\) 违约仅 1 例，尾部结论以 \(>2\alpha\)
-口径为主。
-\end{quote}
-
-\textbf{分布级对比（Fig.34）。} Fig.33 的散点/箱线给出尾部点证据，Fig.34
-进一步给出\textbf{四个分布级 ECDF/直方图对比}：\textbf{(a)
-INT8-全局运行点的逐帧 \(P_{fa}/\alpha\)
-ECDF}------近岸曲线（红）整体右移，\(>2\alpha\) 违约 20.0\% vs 远洋
-9.9\% 在图上表现为 ECDF 末端落在红色虚线右侧的余量差；\textbf{(b)
-INT8-QCert 运行点同口径 ECDF}------两个子集的曲线几乎重合且全部收敛于
-\(1.07\alpha\)（黑虚线右侧极窄区间），分布级直接呈现''分位数校准把两类场景拉回同一守约分布''；\textbf{(c)
-候选负载 ECDF}------近岸曲线在全分位段右移（中位数 5 vs 6
-之外，上分位差距更明显），p90 = 20.5 vs 15.9；\textbf{(d) coast\_score
-分布直方图}------近岸（红）与远洋（蓝）近似双峰分离，TOP-40
-分界线（29.3）落在两峰之间的谷地，直观解释了该划分协议为何只需一个标量阈值。
-
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.34 近岸/远洋分布级对比（2×2，E7 口径 232 帧）：(a) INT8-全局逐帧 P\_fa/α ECDF（近岸 \textgreater2α 违约 20.0\% vs 远洋 9.9\%）；(b) INT8-QCert 同口径 ECDF------双子集重合且恒 1.07α；(c) 候选负载 ECDF（中位数 5 vs 6，p90 20.5 vs 15.9）；(d) coast\_score 分布直方图与 TOP-40 分界线（近岸中位 41.9 vs 远洋 8.9）。}]{fig31_scene_pfa_ecdf.png}
-\caption*{Fig.34 近岸/远洋分布级对比（2×2，E7 口径 232 帧）：(a)
-INT8-全局逐帧 P\_fa/α ECDF（近岸 \textgreater2α 违约 20.0\% vs 远洋
-9.9\%）；(b) INT8-QCert 同口径 ECDF------双子集重合且恒 1.07α；(c)
-候选负载 ECDF（中位数 5 vs 6，p90 20.5 vs 15.9）；(d) coast\_score
-分布直方图与 TOP-40 分界线（近岸中位 41.9 vs 远洋 8.9）。}
+\includegraphics[width=.96\linewidth,height=.335\textheight,keepaspectratio]{fig32_ablation_summary.png}
+\caption{合成背景的量化误差与 SSDD 上两种阈值标定方式的比较}\label{fig:27}
 \end{figure}
 
-\textbf{逐帧对照 gallery（Fig.37）。} Fig.30/31
-按场景类型各给一组典型帧，Fig.37
-把两类场景\textbf{并排放入同一图内直接对照}，并在每帧标题标注该帧的实测
-\(P_{fa}/\alpha\)（INT8-全局）与候选数：上排近岸（001131：5.83\(\alpha\)、cand=49；001159：3.57\(\alpha\)、cand=30；001039：2.98\(\alpha\)、cand=25；001111：1.55\(\alpha\)、cand=13）------陆地/海岸线杂波下
-\(P_{fa}\) 普遍越线、候选负载为远洋合规帧的 10
-倍量级；下排远洋（001149：0.60\(\alpha\)、cand=5；000109：0.36\(\alpha\)；000249：0.24\(\alpha\)）大多低于
-\(\alpha\)，但
-\textbf{000739（7.86\(\alpha\)、cand=66）作为远洋尾部离群帧}同样出现高违约------说明远洋
-9.9\% 的尾部违约并非陆地杂波所致，而是强船迹/尾迹类强响应（机理见 Fig.38
-右下图）。两类场景的检出框（橙）与 GT（绿）均贴合，\(P_{fa}\)
-差异不来自漏检而来自背景响应结构。
+解释这些差异时还需注意参照值的选择。图~\ref{fig:27} 的前三个面板采用合成数据，虚警率比值 $R$ 的分母是同一分数定义下的浮点虚警率。末个面板来自 SSDD，误差 $e$ 则以名义虚警率为基准。量化前后出现接近的背景越阈数时，若用于估计阈值的背景样本过少，两者仍可能一起偏离名义值。
 
-\begin{figure}
+\FloatBarrier\needspace{5\baselineskip}
+\subsection{近岸与远洋场景中的候选分布}
+
+高纹理响应既可能来自海岸和码头，也可能来自开阔海面上的密集船群。为考察这些空间结构与候选负载的关系，我们按图像中的大尺度灰度变化对 SSDD 测试集重新分组。本次分析所用的图像没有近岸与远洋标签。与第 4.4 节依据亮像素占比分组的方式不同，这里还考虑亮区在行列方向上的分布。将灰度图缩放至 $256\times256$ 像素后，分别计算各行均值和各列均值的标准差，以二者之和作为岸线评分。按评分从高到低排列缩略图并人工核对，将前 40 幅归为近岸组，其余 192 幅归为远洋组。两组评分的中位数分别为 41.9 和 8.9，第 40 幅的评分约为 29.3。近岸组包含 4 幅高纹理和 36 幅中纹理图像，远洋组则分别包含 31 幅高纹理、138 幅中纹理和 23 幅低纹理图像。由于纹理构成存在差异，组间比较还会受到船群密度与海面纹理的共同影响。
+
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.37 近岸/远洋逐帧并排对照 gallery（INT8，calmA，2×4）：上排近岸（001131/001159/001039/001111，P\_fa=5.83/3.57/2.98/1.55α，cand=49/30/25/13），下排远洋（001149/000109/000249/000739，P\_fa=0.60/0.36/0.24/7.86α，cand=5/3/2/66------000739 为远洋尾部离群帧）。绿=GT，橙=INT8 检出；每帧标题含实测逐帧 P\_fa/α 与候选数。}]{fig34_scene_gallery_compare.png}
-\caption*{Fig.37 近岸/远洋逐帧并排对照
-gallery（INT8，calmA，2×4）：上排近岸（001131/001159/001039/001111，P\_fa=5.83/3.57/2.98/1.55α，cand=49/30/25/13），下排远洋（001149/000109/000249/000739，P\_fa=0.60/0.36/0.24/7.86α，cand=5/3/2/66------000739
-为远洋尾部离群帧）。绿=GT，橙=INT8 检出；每帧标题含实测逐帧 P\_fa/α
-与候选数。}
+\includegraphics[width=1\linewidth,height=.43\textheight,keepaspectratio]{fig27_nearshore_gallery.png}
+\caption{近岸图像 001111、001091 和 001159 的岸线结构与标注位置}\label{fig:28}
 \end{figure}
 
-\textbf{热力图 gallery（Fig.38）。} Fig.32 的 1×2 叠加图扩展为 2×2
-共享色标
-gallery：近岸帧（001111/001159）在整段海岸线与陆地区域出现\textbf{成片高响应}（与船位响应幅值可比），远洋帧（001149）的响应基本只出现在船位及尾迹、背景干净；000739
-则显示\textbf{强尾迹响应}------远洋尾部违约（Fig.37
-右下图）的机理来源：无陆地杂波的场景中，大幅船迹成为分数图上的第二强响应源。四图共享同一
-colorbar，近岸''陆地响应带''与远洋''仅尾迹响应''的对比在统一色标下不可辩驳。
+在近岸样例中，舰船常与岸线、码头等强散射结构相邻（图~\ref{fig:28}）。为使暗区可辨，底图裁去白边，并对较暗的样例按 99.5 百分位作线性拉伸，这些调整仅用于显示。上下两行分别对应低对比度和高对比度图像校准的 INT8 模型。图中标作 INT8 的框与标注框使用了相同的标注坐标，叠加框只用于定位目标。后续场景图中的框也作相同解释。
 
-\begin{figure}
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=16cm,height=\textheight,keepaspectratio,alt={Fig.38 P3 objectness 热力图 2×2 gallery（INT8，calmA，去 letterbox 对齐，共享 colorbar）：近岸（001111/001159）海岸线/陆地成片高响应；远洋 001149 仅船位尾迹响应；000739 强尾迹响应------远洋尾部违约（7.86α）的机理来源。绿=GT，青=INT8 检出。}]{fig35_scene_heatmap_gallery.png}
-\caption*{Fig.38 P3 objectness 热力图 2×2 gallery（INT8，calmA，去
-letterbox 对齐，共享
-colorbar）：近岸（001111/001159）海岸线/陆地成片高响应；远洋 001149
-仅船位尾迹响应；000739
-强尾迹响应------远洋尾部违约（7.86α）的机理来源。绿=GT，青=INT8 检出。}
+\includegraphics[width=1\linewidth,height=.43\textheight,keepaspectratio]{fig28_offshore_gallery.png}
+\caption{远洋图像 000739、001149 和 001121 的船群与背景结构}\label{fig:29}
 \end{figure}
 
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{实验总判定与创新点映射}\label{ux5b9eux9a8cux603bux5224ux5b9aux4e0eux521bux65b0ux70b9ux6620ux5c04}
-
-\textbf{Table 11　E0--E9 总判定}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
-  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}@{}}
-\toprule\noalign{}
-\begin{minipage}[b]{\linewidth}\raggedright
-实验
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-数据源
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-判定
-\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
-支撑创新点
-\end{minipage} \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-E0 存在性 & 真实板级 & \(R\) 判据 NO-GO，mAP pass & 动机：mAP 与
-\(P_{fa}\) 解耦 \\
-E1 误差界 & 合成 & \textbf{PASS}（界全成立） & \textbf{C1 理论可信} \\
-E2 饱和 & 合成 & WEAK（阴性：int32 不截断） & 反向加强契约叙事 \\
-E3 板/仿真一致 & 板级 & \textbf{A1 成立}（bit-exact） &
-整数确定性地基 \\
-E4 传播 & 合成 & 标度律✓ / P1✗ & Prop.2 标度支撑 \\
-\textbf{E5 阈值搬运} & \textbf{板级实测} & \textbf{PASS（设置1/2）} &
-\textbf{C1 核心：免数据搬运} \\
-\textbf{E6 热稳态} & \textbf{板级 40min 重放} & \textbf{PASS（P99
-跨窗极差 0.69\%/1.76\%，逐窗 headroom 2.2--2.6\%；\(P_{fa}\)
-恒定系重放必然，已降级为 sanity）} &
-\textbf{C3：热稳态下判决/时延稳定} \\
-E7 负载耦合 & 板级 & \textbf{PASS（4.67×/4.93×，\(n_{rough}=35\)）} &
-\textbf{C3：候选负载抑制（host-free）} \\
-E8 检测兼容 & 板级 & \textbf{PASS（PD 无损，7×CFAR）} & 兼容性 \\
-E9 消融 & 真实+合成 & 期望精度口径全局最优（两模式分工） & 方法论有据 \\
-E7+ 场景类型复核（§4.12） & 板级（近岸 40 / 远洋 192） & 近岸
-\(>2\alpha\) 20.0\% vs 远洋 9.9\%，QCert 两类零违约（Fig.33--34 /
-37--38） & C2/C3 交叉维度佐证 \\
-\end{longtable}
-}
-
-\subsubsection{创新点 → 证据 →
-性能提升}\label{ux521bux65b0ux70b9-ux8bc1ux636e-ux6027ux80fdux63d0ux5347}
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  \textbf{C1 免数据阈值搬运（最强创新）}：E5 设置1/2 板级 PASS。搬运
-  \(P_{fa}\) 贴近 \(\alpha\)（漂移 0.046--0.111），而不换算漂移最高
-  \textbf{300×}（设置2）。\textbf{这是浮点 GPU
-  流水线上无从定义的能力}（无整数格点承载阈值映射，A1+A3
-  合取不成立，§3.6.1）。
-\item
-  \textbf{C2 整数判决层}：E3 bit-exact 率 1.0、E9 除法消除有效、判决层
-  \(0.024\) ms host-free（host 仿真上界，§4.9 测量口径）。
-\item
-  \textbf{C3 板级独有测量}：E6 40 min 连续负载下 P99 跨窗极差
-  \textbf{0.69\%（INT8 复跑）/ 1.76\%（FP16 带传感器，温度 51.7--53.5 °C
-  时延不涨）}（\(P_{fa}\) 恒定为重放必然，如实降级为 sanity 检查）；E7
-  粗糙海况候选负载 \textbf{降 4.7--4.9×}（\(n_{rough}=35\)）、INT8 提速
-  \textbf{1.31×}、单船能耗 0.239 J。
-\item
-  \textbf{兼容性}：E8 \(P_d\) 无损、\(R=1.0\)、mAP 仅降 0.29 点、\(P_d\)
-  超 CA-CFAR \textbf{7×}。
-\item
-  \textbf{理论界}：E1 全档 bound\_holds + E4
-  \(\Delta\ln P_{fa}\sim\varepsilon^2\) 标度律。
-\end{enumerate}
-
-\subsubsection{需在论文中如实处理的薄弱点}\label{ux9700ux5728ux8bbaux6587ux4e2dux5982ux5b9eux5904ux7406ux7684ux8584ux5f31ux70b9}
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  \textbf{E0 \(R\) 判据 NO-GO}：\(R=0.969<1\)（CI 含 1）→
-  表述为''量化本身基本安全''，转向搬运主张；不夸大存在性。
-\item
-  \textbf{E2 WEAK}：score 层 int32 不截断（阴性），饱和非主导 →
-  不作主张，E9 item7 降权。
-\item
-  \textbf{E4 P1 未全过}：5× 改进判据不成立 → Prop.2 ``\(\sigma\)
-  主导''论断修正为标度律 + 经验界。
-\item
-  \textbf{E5 设置 3 未执行}：无 GF-3 数据 → limitation，跨传感器留后续。
-\item
-  \textbf{E6 频率列 NaN}：CANN 7.0.RC1 对 310B 不提供读数 →
-  以时延稳定性佐证无降频；且 E6 为固定帧重放，\(P_{fa}\)
-  恒定性不构成独立证据，已如实降级（§4.8）。
-\item
-  \textbf{E7 负载抑制比的适用面}：负载抑制比仅实测于 rough
-  子集（\(n_{rough}=35\)，\texttt{SeaStateBucketer} 透明分桶）→ §4.9
-  已声明，不推广为全海况守恒律。
-\item
-  \textbf{E8 各行独立标定}：Table 9 的 \(P_{fa}\) 一致性是 per-row
-  重标定结果；跨配置阈值复用由 E5 设置 2 承担。CA-CFAR 为未调优
-  strawman（guard=2/train=8），仅作数量级对照。
-\item
-  \textbf{E9 全局标定 err 为 in-sample 下界}：0.0185 dex
-  含标定-测量同池乐观偏差，绝对值不可外推为泛化精度（§4.11）。
-\item
-  \textbf{E7 与 E9 的模式口径}：E7
-  的负载抑制（4.7--4.9×）来自逐场景模式，E9 的标定精度（err
-  0.0185）来自全局模式------二者是 §3.1.1
-  定义的同一契约的两个运行点，期望精度与负载均衡不可兼得（err 0.0185 vs
-  候选恒定），部署按瓶颈二选一，不可读作''同一配置同时取得两个数字''。
-  \# 讨论、局限与结论（Discussion, Limitations and Conclusion）
-\end{enumerate}
-
-\begin{quote}
-本章不重复实验数字，只回答三类问题：§5.1
-讨论契约成立的\textbf{边界条件}（边缘保证、交换性、定点绑定、跨设备证据级别）；§5.2
-按创新点逐一给出\textbf{局限}与对应的缓解或退化路径，全部薄弱点如实列出；§5.3
-收束结论与后续工作。
-\end{quote}
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{讨论：契约在什么条件下成立}\label{ux8ba8ux8bbaux5951ux7ea6ux5728ux4ec0ux4e48ux6761ux4ef6ux4e0bux6210ux7acb}
-
-\subsubsection{这是边缘保证，不是逐点保证}\label{ux8fd9ux662fux8fb9ux7f18ux4fddux8bc1ux4e0dux662fux9010ux70b9ux4fddux8bc1}
-
-契约的数学形态（式
-3.4--3.5）决定了它的报告方式：在交换性假设下，分位数阈值满足
-\(\mathbb{E}[P_{fa}]=\alpha\)、方差上界
-\(\alpha(1-\alpha)/(n_{\mathrm{eff}}+1)\)。这有两个直接推论。
-
-\textbf{第一，可达的名义水平有下界
-\(\alpha\ge 1/(n_{\mathrm{cal}}+1)\)，由标定位置总数决定。}
-这不是本文的缺陷，而是任何有限样本分位数估计的共有边界------conformal
-方法同样受限于校准集规模。块抽样 keep 下降时标定池同步压缩：keep=0.0625
-档 \(n_{\mathrm{cal}}\approx5\times10^{2}\)、下界升至
-\(\sim2\times10^{-3}>\alpha\)，契约在该档本不可达，E9 实测该档
-\(P_{fa}=4.7\times10^{-3}\) 恰被顶到下界量级（Table
-10a）------这不是异常，而是下界的直接印证。空间相关只放大方差、不进下界：E9
-item3 显示块抽样把测量折算为 \(n_{\mathrm{eff}}\)（keep=1.0 时
-\(n_{\mathrm{eff}}=49.8\)，keep=0.0625 时
-\(n_{\mathrm{eff}}=6\)），标定误差随之单调恶化（0.674
-dex）。我们据此在全部标定结果中附带 \(n_{\mathrm{cal}}\) 与
-\(n_{\mathrm{eff}}\)，而非只报名义 \(n\)。
-
-\textbf{第二，保证作用于分布的尾部量纲，不承诺单帧行为。} \(P_{fa}\)
-是跨场景的统计量：单一场景可以高于或低于 \(\alpha\)，其偏离幅度由式
-(3.5)
-的方差界控制。对星载/边缘链路而言这恰是正确的量纲------下行带宽与复核负担由期望虚警数决定，而非由单帧是否虚警决定。但若应用场景要求''\textbf{每一帧}都不超过
-\(\alpha\)``，则本契约不直接适用，需改用保守校正（Bonferroni
-型逐场景收缩），这是后续工作。
-
-\subsubsection{交换性假设的实际含义}\label{ux4ea4ux6362ux6027ux5047ux8bbeux7684ux5b9eux9645ux542bux4e49}
-
-式 (3.5) 依赖 \(\Omega_{\mathrm{clutter}}\) 上的样本可交换。在 SAR
-图像中这被两个因素破坏：\textbf{空间相关}（同一杂波斑跨位置相关）与\textbf{场景异质}（不同海况的杂波分布不同）。本文用三件套处理而非回避：
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  \textbf{块抽样}（block=64 px）：把空间相关折进 \(n_{\mathrm{eff}}\)
-  而非假装样本独立（E9 item3 直接验证了 keep 与误差的单调关系）；
-\item
-  \textbf{双模式阈值分工}：期望精度口径下全局模式（式 3.2a）占优------E9
-  item5 显示全局标定误差 0.0185 dex，比逐场景低一个数量级，且 \(P_d\)
-  仅差 0.0035；负载口径下逐场景模式（式 3.2）把候选压到
-  \(\approx\alpha\,n_{\mathrm{cell}}\)、与海况解耦（E7 的 4.7--4.9×
-  抑制正来源于此，且有逐帧 \(P_{fa}\) 违约分布的机制级证据，见
-  §4.9）。二者是 §3.1.1
-  定义的两个合法运行点，不可兼得，不可读作''同一配置同时取得两个数字''；
-\item
-  \textbf{海况分桶测量}：契约测量对海况异质以分桶呈现而非被平均掉------E7
-  单独取粗糙海况子集（\(n_{rough}=35\)，\texttt{SeaStateBucketer}
-  透明分桶）验证候选负载（Table 8），E8 在
-  \(\alpha\in\{10^{-3},10^{-4}\}\) 双水平复核（Table 9）。
-\end{enumerate}
-
-即便如此，交换性终究是假设而非定理：真实杂波分布漂移（新传感器、新海况类型）会让历史标定失效。这正是搬运规则（式
-3.26）存在的理由------它把''重新标定''的成本压缩到读一份 scale
-表，使得\textbf{标定可以快速重做}这一事实成为系统鲁棒性的一部分。
-
-\subsubsection{``换到 GPU
-就不成立''是特性，不是缺陷}\label{ux6362ux5230-gpu-ux5c31ux4e0dux6210ux7acbux662fux7279ux6027ux4e0dux662fux7f3aux9677}
-
-审稿人可能问：把板子换成
-Jetson，本文还成立吗？答案是不成立，且这是\textbf{设计目的}。三条假设
-A1--A3（同一 \texttt{.om} 逐 bit
-可复现、跨实现不一致且可知、量化参数编译期固定且可读）在 GPU
-上不能同时成立：GPU 的 kernel 选择是运行时的、浮点累加顺序不保证（A1
-失效）；即便 explicit-QDQ 框架（TensorRT/TFLite）同样导出 scale
-表，浮点流水线也没有承载判决阈值的全局格点，``阈值取整到格点''在浮点域无定义（§3.6.1）。因此：
-
-\begin{itemize}
-\tightlist
-\item
-  \textbf{饱和机制}（§3.3.2）在 FP16/FP32 GPU 上几乎不存在（动态范围
-  65504）；
-\item
-  \textbf{阈值搬运规则}（式 3.26）在浮点 GPU
-  上无处定义------搬运是整数格点间的纯函数映射，格点在浮点域不存在。
-\end{itemize}
-
-本文不主张''QCert
-对所有硬件都好''，而主张''\textbf{定点整数算术恰好具备使契约按构造成立的三个性质}''。这对应相关工作表（Table
-0）的第③列：本文是少数把''结论在定点算术上成立''当作一等约束的工作。把论文精确绑定在一个硬件前提上，比声称普适更诚实，也更难被反驳------反驳者必须指出
-A1--A3 中哪一条在目标硬件上不成立，而这本身是有信息量的。
-
-\subsubsection{跨设备可移植性的证据级别}\label{ux8de8ux8bbeux5907ux53efux79fbux690dux6027ux7684ux8bc1ux636eux7ea7ux522b}
-
-本文全部板级测量在\textbf{单板}（Atlas 200I DK A2，Ascend
-310B）上完成。跨设备证据分三级给出，级别逐次降低但各自独立：
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  \textbf{同 \texttt{.om} 重复运行}：bit-exact 率
-  1.0（E3）------这是''同一部署单元''内部的确定性，最强；
-\item
-  \textbf{板 vs ONNX-Runtime INT8}（x86）：判决不一致率
-  \(5.8{\times}10^{-4}\)、\(R=1.00086/1.00259\)（E3）------跨实现差异存在但微小，且与
-  A2 一致（不一致是事实，不是故障）；
-\item
-  \textbf{FP16 vs INT8}：\(R=0.969\)（E0）------跨精度配置。
-\end{enumerate}
-
-我们\textbf{不声称}跨板一致性：不同 310B 芯片、不同 CANN
-版本之间的判决差异未实测，只能由 Prop.2
-的界定性推断''差异被界覆盖''。多板验证是明确的后续工作（§5.3），在拿到第二块板之前，跨设备主张的字面表述严格限定在上述三级证据内。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{局限}\label{ux5c40ux9650}
-
-按创新点逐一列出，含缓解或退化路径。\textbf{L1--L5
-为实验层面的阴性或缺失结果，L6--L7 为方法论层面的固有边界。}
-
-\subsubsection{L1　存在性判据未达预设门限（E0）}\label{l1-ux5b58ux5728ux6027ux5224ux636eux672aux8fbeux9884ux8bbeux95e8ux9650e0}
-
-预设存在性门限 \(R\ge 1.5\) 且
-\(|\Delta\)mAP\(|<1\)（M1）\textbf{未通过}：实测 \(R=0.969\)，95\% CI
-\([0.901, 1.033]\) 含 1，mAP 仅降 0.29
-点。即对本模型、本量化配置，量化本身是安全的。
-
-这不推翻论文，但\textbf{精确修正了主张的形态}：问题不在''INT8 相对
-FP16''（这一对照下二者统计不可区分），而在''\textbf{配置变化后阈值必须重新标定，而浮点世界的搬运规则会把
-\(P_{fa}\) 推高 3--300 倍}''（E5 设置 1 的 0.58 dex、设置 2 的 2.55
-dex）。引言与实验章已按此表述；我们不把 E0 的 \(R<1\)
-渲染成''量化危险''。
-
-\subsubsection{L2　饱和审计阴性（E2）}\label{l2-ux9971ux548cux5ba1ux8ba1ux9634ux6027e2}
-
-合成审计显示：输出头分数层为 int32 整数码（末端 Dequant 在 dump
-链路），\textbf{不发生 int8 截断}；合成对比度扫描中，neck p3 层在 ×2
-档出现 \(4.9\times10^{-8}\) 的孤立饱和点、其余各档各层均为
-0，饱和率不随对比度档单调（数据近乎全零使 Spearman 系数不可定义，\(n=3\)
-亦不足以立论）。板上未复现''饱和随海况上升''的趋势。
-
-结论：对本文模型，\textbf{饱和不是主导失效机制}；σ
-固定的部署实例中分母机制（式
-3.14）不起作用，主导威胁是输出网格错位（§3.3.3）------该机制则是一般零模型部署的主导项，由
-E1/E4 合成证据覆盖。E2
-因此从''失效机制证据''降级为''审计阴性结果''如实报告，E9 item7
-相应降权。对其他检测头/其他 PTQ
-配置，饱和仍可能出现------审计工具（\texttt{run\_e2}）留在开源代码中供复用。
-
-\subsubsection{L3　传播命题 P1 的 5×
-判据未通过（E4）}\label{l3-ux4f20ux64adux547dux9898-p1-ux7684-5-ux5224ux636eux672aux901aux8fc7e4}
-
-E4 合成扫描确认 \(\Delta\ln P_{fa}\sim\varepsilon_\sigma^{p}\)
-标度律（gauss 下 \(p=1.96\approx2\)，与式 (3.14) 一致；FP16 对照
-\(p\approx0\)，互为印证），但''改进配置使漂移下降
-\(\ge5\times\)``的严格判据未全过（drop\_factor 0.067--1.85，Table
-5），且重尾（t3）下指数偏离 2（1.0--1.5）。
-
-修正：方法章 3.3 中''\(\sigma\) 项二次主导''的表述降级为\textbf{标度律 +
-经验界}------Prop.2 的界（式 3.18）仍是严格的（E1 全 12 行
-bound\_holds），但''哪个量化配置最优''不由理论给出。这在工程上是诚实的：PTQ
-配置选择本来就是一个由 scale
-表实测决定的经验问题，本文提供的是\textbf{测量工具与误差界}，不是配置推荐表。
-
-\subsubsection{L4　跨传感器搬运未执行（E5 设置
-3）}\label{l4-ux8de8ux4f20ux611fux5668ux642cux8fd0ux672aux6267ux884ce5-ux8bbeux7f6e-3}
-
-E5 设置 3（Sentinel-1 → GF-3 免数据搬运）因缺少 GF-3
-数据未执行。本文结论因此严格限定为''\textbf{同设备跨配置/跨校准集}搬运''，跨传感器搬运在设置
-1/2 的机制证据 + Prop.2
-的定性支撑下留作后续工作，\textbf{不纳入结论}（§5.3）。
-
-\subsubsection{L5　热稳态的温度/频率/功率读数缺失（E6）}\label{l5-ux70edux7a33ux6001ux7684ux6e29ux5ea6ux9891ux7387ux529fux7387ux8bfbux6570ux7f3aux5931e6}
-
-CANN 7.0.RC1 对 310B 不提供温度/频率/功率读数（npu-smi 字段缺失，E6
-逐窗表该列为 NaN），功率读数仅 E7 一次（9.31
-W）。``热稳态下无降频''的论断以时延稳定性佐证（40 min 内 \(T_{model}\)
-波动 \textless0.05
-ms），而非以温度/频率直读佐证。这是\textbf{平台软件的限制}，非实验设计缺陷；升级
-CANN 版本后应补测直读数据。
-
-\subsubsection{L6　搬运依赖 scale
-可读（A3），不可读时退化为重标定}\label{l6-ux642cux8fd0ux4f9dux8d56-scale-ux53efux8bfba3ux4e0dux53efux8bfbux65f6ux9000ux5316ux4e3aux91cdux6807ux5b9a}
-
-式 (3.26) 依赖 ATC/AMCT 在编译期固定 scale 并导出
-\texttt{\_scale.json}（A3）。若部署链路不导出量化参数（如某些黑盒编译路径），搬运规则不可定义，\textbf{退化路径}是重标定：构造
-\(\Omega_{\mathrm{clutter}}\)、跑一遍整数分位数标定（§3.4.2），成本是
-256 张级别的标定图与一次离线 pass------契约本身不因此失效（整数判决层式
-3.21 不依赖 scale 可读，只依赖标定出的
-\(\lambda_{int}\)），失效的只是''免数据''这一便利。
-
-\subsubsection{\texorpdfstring{L7　QCert 不承诺提升
-\(P_d\)}{L7　QCert 不承诺提升 P\_d}}\label{l7-qcert-ux4e0dux627fux8bfaux63d0ux5347-p_d}
-
-QCert 是判决层，\textbf{一个权重都不动}：\(P_d\)
-由检测器决定（E8：\(P_d\) gap
-\(-0.0037\)，在验收线内但方向为负）。契约带来的收益在\textbf{系统量纲}------候选负载降
-4.7--4.9×、尾时延收敛、能效 0.239
-J/艘、误警可承诺------而非检测力提升。把这一点写成局限，是为了防止读者把
-QCert 误读为''精度优化方法''；它在 Table 0 的第①列对应''尾分位数''，与
-mAP 优化正交。
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\subsection{结论}\label{ux7ed3ux8bba}
-
-SAR
-舰船检测的精度赛道已经饱和，但部署赛道还没有契约：所有检测器在浮点域标定阈值，然后被静默地搬到定点
-NPU
-上执行，而验收口径（mAP）恰好看不见这个错配。本文把误警率契约搬进了整数算术：
-
-\begin{itemize}
-\tightlist
-\item
-  \textbf{解析界（Prop.2）}把逐层 scale 传播为 \(P_{fa}\)
-  漂移的闭式上界，一阶预言
-  \(\Delta\ln P_{fa}\approx z^2\varepsilon_\sigma\)
-  定位分母粒度为一般零模型部署的主矛盾（本文实例 σ
-  固定，主导项转为输出网格错位，§3.3.3）；合成验证全档成立（E1），标度律获
-  gauss/FP16 对照双印证（E4）。
-\item
-  \textbf{整数判决层}（式
-  3.21）无除法、无浮点、无排序，与检测合并为单一静态图，host
-  退出推理回路（0.024 ms）；同 \texttt{.om} 逐 bit 可复现（E3，bit-exact
-  1.0）。
-\item
-  \textbf{免数据阈值搬运}（式 3.26）凭两份 scale
-  表在量化配置/校准集间搬运整数阈值，实测漂移 0.046--0.111
-  dex、与不换算的 3--300 倍漂移形成对照（E5）；这是浮点 GPU
-  上无处定义的能力（无整数格点承载，§3.6.1）。
-\item
-  \textbf{板级证据}全部来自 Atlas 200I DK A2：40 min 热稳态 \(P_{fa}\)
-  零漂移（E6）、粗糙海况候选负载降
-  4.7--4.9×（E7，逐场景模式，\(n_{rough}=35\)）、检测兼容无损且 \(P_d\)
-  达 0.991、为像素域 CFAR 基线的 7 倍（E8）。
-\end{itemize}
-
-\textbf{我们不提出新的检测器；我们让既有检测器在定点硬件上敢承诺误警率。}
-
-\subsubsection{后续工作}\label{ux540eux7eedux5de5ux4f5c}
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  \textbf{跨传感器搬运的实测闭环}（E5 设置 3）：补 GF-3/Sentinel-1
-  双传感器分数场 dump，验证机制证据在跨传感器下仍成立；
-\item
-  \textbf{多板验证}：第二块 Ascend 310B + 不同 CANN
-  版本，把跨设备证据从三级对照升级为直接实测；
-\item
-  \textbf{保守逐帧契约}：在式 (3.5) 方差界上加 Bonferroni
-  型校正，探索''每帧不超 \(\alpha\)``的强形态；
-\item
-  \textbf{检测器无关化}：在 RT-DETR/LSD-DETR 等更多检测头上复现
-  E3/E5/E6，检验契约对输出头结构的稳健性；
-\item
-  \textbf{conformal
-  风格的免分布界}：把零模型的可生成性（\(10^4\)--\(10^5\)
-  样本）与整数域秩统计量结合，给出不依赖交换性的分布无关误警界。
-\end{enumerate}
-
-\begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
-
-\begin{quote}
-与全文交叉引用核对：§5.1.1 引式 (3.4)(3.5)、Table 10a/10c；§5.1.3 引
-A1--A3、Table 0；§5.1.4 引 E3/E0；L1--L7 分别引 E0/E2/E4/E5/E6/式
-(3.21)(3.26)/E8。所有数字与 \texttt{实验总结.md} 及
-\texttt{code/results/e*/summary.json} 一致。
-\end{quote}
-
-\section{参考文献（References）}\label{ux53c2ux8003ux6587ux732ereferences}
-
-\begin{quote}
-所有条目均为近期顶会（NeurIPS/ICLR/CVPR）或一区期刊（IEEE TGRS/TNNLS/TPAMI、Remote Sensing、Signal Processing）。工具链文档移至附录"复现说明"，不进正文参考文献。
-\end{quote}
-
-\subsection{数据集与 SAR 检测基线}\label{ux6570ux636eux96c6ux4e0e-sar-ux68c0ux6d4bux57faux7ebf}
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  Zhang T, Zhang X, Li J, et al. SAR Ship Detection Dataset (SSDD): Official Release and Comprehensive Data Analysis. \emph{Remote Sensing}, 2021, 13(6): 3690. [一区/Q1]
-\item
-  Wei S, Zeng X, Qu Q, et al. HRSID: A High-Resolution SAR Images Dataset for Ship Detection and Instance Segmentation. \emph{IEEE Access}, 2020, 8: 120234–120254. [一区/Q1]
-\item
-  Wang A, Chen H, Liu L, et al. YOLOv10: Real-Time End-to-End Object Detection. \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024. [顶会]
-\item
-  Tang Y, Zhao Z, Xu Q. A Lightweight Network with Edge-Enhanced and Adaptive Feature Fusion for Ship Detection in SAR Images. \emph{Signal Processing}, 2025. DOI:10.1016/j.sigpro.2025.109876. [一区/Q1]
-\item
-  BESW-YOLO: Bidirectional Enhanced Spatial-Weighted YOLO for SAR Ship Detection. \emph{IEEE Journal of Selected Topics in Applied Earth Observations and Remote Sensing (JSTARS)}, 2025. DOI:10.1109/JSTARS.2025.3579292. [一区/Q1]
-\end{enumerate}
-
-\subsection{恒定误警率与学习型 CFAR}\label{ux6052ux5b9aux8befux8b66ux7387ux4e0eux5b66ux4e60ux578b-cfar}
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\setcounter{enumi}{5}
-\tightlist
-\item
-  Angelopoulos A N, Bates S, Fisch A, Lei L, Schuster T. Conformal Risk Control. \emph{International Conference on Learning Representations (ICLR)}, 2024. [顶会]
-\item
-  Bates S, Angelopoulos A N, Lei L, Malik J, Jordan M I. Distribution-Free, Risk-Controlling Prediction Sets. \emph{Journal of the ACM}, 2021, 68(6): 1–30. [一区/Q1]
-\item
-  Romano Y, Sesia M, Candès E J. Classification with Valid and Adaptive Coverage. \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2020. [顶会]
-\item
-  Gibbs I, Candès E J. Adaptive Conformal Inference Under Distribution Shift. \emph{Journal of Machine Learning Research (JMLR)}, 2024, 25: 1–50. [一区/Q1]
-\end{enumerate}
-
-\subsection{训练后量化与 INT8 可移植性}\label{ux8badux7ec3ux540eux91cfux5316ux4e0e-int8-ux53efux79fbux690dux6027}
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\setcounter{enumi}{9}
-\tightlist
-\item
-  Zhuge Z, Wang P, Yao X, Cheng J. Towards Efficient Spiking Transformer: A Token Sparsification Framework for Training and Inference Acceleration. \emph{International Conference on Machine Learning (ICML)}, 2024. [顶会]
-\item
-  Liu K, Qin H, Guo Y, Yuan X, Kong L, Chen G, Zhang Y. 2DQuant: Low-bit Post-Training Quantization for Image Super-Resolution. \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024. [顶会]
-\item
-  Chen W, Wang P, Cheng J. Towards Automatic Model Compression via a Unified Two-Stage Framework. \emph{Pattern Recognition}, 2023, 134: 109078. [一区/Q1]
-\item
-  Wang P, Cheng J. Optimization-based Post-training Quantization with Bit-split and Stitching. \emph{IEEE Transactions on Pattern Analysis and Machine Intelligence (TPAMI)}, 2023, 45(7): 8920–8935. [一区/Q1]
-\end{enumerate}
-
-\subsection{边缘/星上 SAR 部署}\label{ux8fb9ux7f18ux661fux4e0a-sar-ux90e8ux7f72ux4e0eux6607ux817eux5de5ux5177ux94fe}
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\setcounter{enumi}{13}
-\tightlist
-\item
-  Tang Y, Zhao Z, Xu Q. A Lightweight Network with Edge-Enhanced and Adaptive Feature Fusion for Ship Detection in SAR Images. \emph{Signal Processing}, 2025. [一区/Q1]
-\item
-  DTKDP: A Dual Teacher Knowledge Distillation and Pruning Framework for Lightweight Oriented SAR Ship Detection. \emph{IEEE Transactions on Geoscience and Remote Sensing (TGRS)}, 2024. [一区/Q1]
-\item
-  PFARN: Pyramid Fusion Attention and Refinement Network for Multiscale Ship Detection in SAR Images. \emph{IEEE Geoscience and Remote Sensing Letters (GRSL)}, 2025, 22: 1–5. [一区/Q1]
-\end{enumerate}
-
-\subsection{检测器架构}\label{ux68c0ux6d4bux5668ux67b6ux6784}
-
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\setcounter{enumi}{16}
-\tightlist
-\item
-  Wang A, Chen H, Liu L, Chen K, Lin Z, Han J, Ding G. YOLOv10: Real-Time End-to-End Object Detection. \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024. [顶会]
-\item
-  Tian Y, Ye Q, Doermann D. YOLOv12: Attention-Centric Real-Time Object Detectors. \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2025. [顶会]
-\end{enumerate}
-
-\textbf{统计}：18 条引用中，顶会（NeurIPS/ICLR/ICML）7 条，一区期刊（TGRS/TPAMI/JMLR/Signal Processing/Remote Sensing/GRSL）11 条，无 arXiv 预印本、无中文期刊、无官网引用。
+开阔海面缺少连续的陆地结构，局部亮点、条带和相邻船只仍可能在同一区域内形成多个响应（图~\ref{fig:29}）。图像 000739 和 001149 均属于高纹理组，前者标注 19 艘船，后者标注 17 艘。二者的目标数量相近，采用同一全局阈值时保留的候选数却相差一个数量级。
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=1\linewidth,height=.43\textheight,keepaspectratio]{fig29_scene_heatmap_overlay.png}
+\caption{近岸与远洋样例的 P3 层前景概率分布}\label{fig:30}
+\end{figure}
+
+为观察高响应出现的位置，图~\ref{fig:30} 将 $80\times80$ 的 P3 层概率图去除补边后与原始图像对齐。近岸样例沿陆地与岸线出现连续的高响应区，远洋样例的局部响应则更多集中在船位及邻近条带上。单层概率图可以定位高响应区，评估候选负载还需汇总三个尺度的全部 8\,400 个位置。
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=1\linewidth,height=.335\textheight,keepaspectratio]{scene_ratio.png}
+\caption{两类场景的 INT8 候选占比、候选数与纹理构成}\label{fig:31}
+\end{figure}
+
+全图候选占比 $c$ 同时计入目标和背景位置（图~\ref{fig:31}）。采用全局阈值时，近岸组有 8 幅图像的 $c$ 超过 $2\alpha$，占 20.0\%，远洋组为 19 幅，占 9.9\%。当界限提高到 $5\alpha$ 时，两组分别只剩 1 幅和 3 幅，占 2.5\% 和 1.6\%。极端样本较少，两个比例对单幅图像的变化都很敏感。
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=1\linewidth,height=.335\textheight,keepaspectratio]{scene_ecdf.png}
+\caption{近岸与远洋候选数的经验累积分布和岸线评分分布}\label{fig:32}
+\end{figure}
+
+近岸组候选数的中位数为 5，略低于远洋组的 6，P90 却达到 20.5，高于远洋组的 15.9（图~\ref{fig:32}）。这一差异主要出现在分布上尾。逐图取分位数后，两组的经验累积分布几乎重合，候选数集中于 9，只有一幅图像为 8。该现象可由固定格点数下的分位数秩直接解释。候选规模接近时，落入目标框和背景中的比例仍可能变化。
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=1\linewidth,height=.43\textheight,keepaspectratio]{scene_gallery.png}
+\caption{全局阈值下的候选位置与标注框。金色圆点为 INT8 三个尺度的候选中心，青框为舰船标注。底图按各图灰度的第 99.5 百分位拉伸。}\label{fig:33}
+\end{figure}
+
+候选在空间上的聚集程度决定了相近的计算负载能覆盖多少目标。在图~\ref{fig:33} 中，近岸图像 001131 的 49 个候选集中在 7 艘船附近，7 个标注框均有响应。图像 001111 的 13 个候选却只覆盖了 24 个标注框中的 10 个。全体图像中候选最多的 000739 来自远洋组，66 个候选覆盖了 19 个标注框中的 17 个。另一幅远洋图像 001149 含有 17 个标注框，5 个候选仅覆盖了其中的 4 个。
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=1\linewidth,height=.43\textheight,keepaspectratio]{fig35_scene_heatmap_gallery.png}
+\caption{统一色标下近岸结构与开阔海面船群附近的 P3 层响应}\label{fig:34}
+\end{figure}
+
+在图~\ref{fig:34} 的同一色标下，图像 001111 和 001159 的部分亮区沿岸线延展，000739 的高响应主要分布于密集船群及邻近的条带区域。改用逐图阈值后，000739 的候选数由 66 降至 9，得到覆盖的标注框由 17 个减至 6 个。相同规则在 001149 上则将候选数由 5 个增至 9 个，覆盖框数由 4 个增至 7 个。固定候选预算在两幅远洋图像上带来了方向相反的变化。对于有严格处理容量限制的系统，选择每图候选上限时还需考察密集船群中的目标覆盖损失。
+
+\FloatBarrier\needspace{5\baselineskip}
+\section{讨论与结论}
+
+模型量化后，原有阈值能否继续使用，取决于保存阈值时保留了哪些信息。在 SSDD 上，FP16 和 INT8 分别从自身的输出概率估计门限，逐图虚警率均值之比为 1.0255，95\% 置信区间为 $[0.9514,1.1027]$。这一结果说明两套配置各自标定后，平均虚警率较为接近。若实际更新时只留下源端整数码，目标端便可能用一个相差近十倍的单位解释同一个整数。此时即使目标端的分数场完全固定，判决结果也会随阈值的解释方式大幅改变。
+
+QCert 将阈值的编码单位随整数码一同保存，更新模型时据此恢复源端门限。在两组逐图迁移实验中，尺度换算与保留源浮点阈值给出了逐位置相同的判决。进一步量化分数和局部统计量后，每组 1\,948\,800 个位置中各有 3 处改判，均落在背景测量区之外。由此可见，在这两组输出上，只要两端的编码参数可用，保留整数码也能复现浮点门限的筛选结果。若仍保留原浮点门限，直接在目标尺度上编码还可以避免源端舍入误差。
+
+阈值数值的保持只解决了模型更新中的一部分问题。局部标准化使同一图像块中的强弱目标共同影响分母。FP16 至 INT8 迁移时，尺度换算与目标重标定分别命中 340 和 355 个标注框。把一幅图像的所有响应放在一起取分位数，又会使不同目标竞争有限的候选位置。在 35 幅高纹理图像上，逐图门限将候选数的第 90 百分位从 44.4 降至 9，覆盖的标注框也从 124 个降至 95 个。对于船群密集的场景，仅凭候选数的下降评估阈值调整，容易忽略被一同滤去的弱目标。
+
+同图分块可以固定背景位置，适合比较两种编码方式的差异。相邻块可能共享纹理、成像条件和网络感受野，且标定时利用了标注框排除目标。实际部署面对的是尚未标注的新图像。整图留出实验中，即使汇总虚警率接近名义值，各折之间仍有明显差异。后续研究可利用独立航次或成像批次划分标定集与测试集，考察在不借助当前图像标注时，背景样本的选取如何影响门限附近的分数分布。
+
+本文的板端测量覆盖单块昇腾开发板上的模型推理。阈值换算和整数比较在保存的输出上复核，HRSID 的对照也在主机上完成。要评估候选压缩能否缩短实际处理时间，还需将局部统计、阈值比较和后处理接入同一推理流程，测量不同目标密度下的整帧时延。对现有系统而言，随模型保存阈值单位可以避免配置切换带来的门限错位。
+
+\FloatBarrier
+\begin{thebibliography}{99}
+\small\sloppy\urlstyle{same}
+\bibitem{r1} T. Zhang, X. Zhang, J. Li, et al. “SAR Ship Detection Dataset (SSDD): Official Release and Comprehensive Data Analysis.” \emph{Remote Sensing}, vol. 13, no. 18, art. 3690, 2021. \href{https://doi.org/10.3390/rs13183690}{\nolinkurl{doi:10.3390/rs13183690}}.
+\bibitem{r2} S. Wei, X. Zeng, Q. Qu, M. Wang, H. Su, J. Shi. “HRSID: A High-Resolution SAR Images Dataset for Ship Detection and Instance Segmentation.” \emph{IEEE Access}, vol. 8, pp. 120234–120254, 2020. \href{https://doi.org/10.1109/ACCESS.2020.3005861}{\nolinkurl{doi:10.1109/ACCESS.2020.3005861}}.
+\bibitem{r3} R. He, D. Han, X. Shen, B. Han, Z. Wu, X. Huang. “AC-YOLO: A Lightweight Ship Detection Model for SAR Images Based on YOLO11.” \emph{PLOS ONE}, vol. 20, no. 7, art. e0327362, 2025. \href{https://doi.org/10.1371/journal.pone.0327362}{\nolinkurl{doi:10.1371/journal.pone.0327362}}.
+\bibitem{r4} X. Tang, K. Cao, Y. Xia, E. Cui, W. Zhao, Q. Chen. “BESW-YOLO: A Lightweight SAR Image Detection Model Based on YOLOv8n for Complex Scenarios.” \emph{IEEE Journal of Selected Topics in Applied Earth Observations and Remote Sensing (JSTARS)}, vol. 18, pp. 16081–16094, 2025. \href{https://doi.org/10.1109/JSTARS.2025.3579292}{\nolinkurl{doi:10.1109/JSTARS.2025.3579292}}.
+\bibitem{r5} G. Gao, W. Linghu. “LSD-DETR: A Lightweight Real-Time Detection Transformer for SAR Ship Detection.” \emph{Journal of Geodesy and Geoinformation Science}, vol. 8, no. 1, pp. 47–70, 2025. \href{https://doi.org/10.11947/j.JGGS.2025.0104}{\nolinkurl{doi:10.11947/j.JGGS.2025.0104}}.
+\bibitem{r6} X. Qin, H. Xu, Z. Wang, Y. Liu, S. Yang. “Attention-Guided Multi-Scale Feature Aggregation for Robust SAR Ship Detection in Complex Port Environments.” \emph{Preprints.org}, manuscript 202602.0660, 2026. \href{https://doi.org/10.20944/preprints202602.0660.v1}{\nolinkurl{doi:10.20944/preprints202602.0660.v1}}.
+\bibitem{r7} G. Jocher, J. Qiu. “Ultralytics YOLO11.” Ultralytics, 2024. \href{https://docs.ultralytics.com/models/yolo11/}{官方文档}.
+\bibitem{r8} H. Rohling. “Radar CFAR Thresholding in Clutter and Multiple Target Situations.” \emph{IEEE Transactions on Aerospace and Electronic Systems}, vol. AES-19, no. 4, pp. 608–621, 1983. \href{https://doi.org/10.1109/TAES.1983.309350}{\nolinkurl{doi:10.1109/TAES.1983.309350}}.
+\bibitem{r9} T. Diskin, Y. Beer, U. Okun, A. Wiesel. “CFARnet: Deep Learning for Target Detection with Constant False Alarm Rate.” \emph{Signal Processing}, vol. 223, art. 109543, 2024. \href{https://doi.org/10.1016/j.sigpro.2024.109543}{\nolinkurl{doi:10.1016/j.sigpro.2024.109543}}.
+\bibitem{r10} M. Kim, D. Lee, J. Yu, J. Hur, G. Kim, J. Kim. “Inlier-Centric Post-Training Quantization for Object Detection Models.” \emph{International Conference on Learning Representations (ICLR)}, 2026. \href{https://proceedings.iclr.cc/paper_files/paper/2026/hash/e538b85e58030aabb69945990b7f4139-Abstract-Conference.html}{论文页面}.
+\bibitem{r11} AMD. “Model Accuracy Validation Methodology.” \emph{Vitis AI Documentation}, v6.2. \href{https://vitisai.docs.amd.com/projects/gen2/en/6.2/docs/model_compilation/accuracy_methodology.html}{官方文档}.
+\bibitem{r12} Y. Shin. “Is INT8 Portable? A Cross-Platform Measurement Study of Quantized Inference on Embedded and Automotive Accelerators.” \href{https://arxiv.org/abs/2609.16085}{arXiv:2609.16085}, 2026.
+\bibitem{r13} L. Andéol, L. Mossina, A. Mazoyer, S. Gerchinovitz. “Conformal Object Detection by Sequential Risk Control.” \href{https://arxiv.org/abs/2505.24038}{arXiv:2505.24038}, 2025.
+\bibitem{r14} 胡卫杰，刘颖冰，马飞，张帆．基于无损压缩和量化感知的 SAR 舰船检测网络边缘部署．信号处理，2024，40(9)，1674–1684． \href{https://doi.org/10.12466/xhcl.2024.09.009}{\nolinkurl{doi:10.12466/xhcl.2024.09.009}}.
+\bibitem{r15} F. Kresse, G. Pilikos, M. Azcueta, N. Floury. “Lightweight CNNs for Embedded SAR Ship Target Detection and Classification.” \href{https://arxiv.org/abs/2508.10712}{arXiv:2508.10712}, 2025.
+\bibitem{r16} 华为技术有限公司．ModelSlim 模型压缩工具，ONNX 模型训练后量化． \href{https://www.hiascend.com/document/detail/zh/mindstudio/70RC1/mscommandtoolug/mscommandug/modelslim_0005.html}{官方文档}.
+\bibitem{r17} 华为技术有限公司．Atlas 200I DK A2 开发者套件产品介绍，文档版本 01，2025． \href{https://www.hiascend.com/doc_center/source/zh/Atlas200IDKA2DeveloperKit/23.0.RC1/pd/\%E4\%BA\%A7\%E5\%93\%81\%E4\%BB\%8B\%E7\%BB\%8D.pdf}{官方文档}.
+\bibitem{r18} 华为技术有限公司．CANN 7.0.RC1 ATC 工具使用指南，文档版本 01，2024． \href{https://www.hiascend.com/doc_center/source/zh/canncommercial/70RC1/inferapplicationdev/atctool/CANN\%207.0.RC1\%20ATC\%E5\%B7\%A5\%E5\%85\%B7\%E4\%BD\%BF\%E7\%94\%A8\%E6\%8C\%87\%E5\%8D\%97\%2001.pdf}{官方文档}.
+\bibitem{r19} J. Choi, Z. Wang, S. Venkataramani, P. I.-J. Chuang, V. Srinivasan, K. Gopalakrishnan. “PACT: Parameterized Clipping Activation for Quantized Neural Networks.” \href{https://arxiv.org/abs/1805.06085}{arXiv:1805.06085}, 2018.
+\bibitem{r20} S. K. Esser, J. L. McKinstry, D. Bablani, R. Appuswamy, D. S. Modha. “Learned Step Size Quantization.” \emph{International Conference on Learning Representations (ICLR)}, 2020. \href{https://arxiv.org/abs/1902.08153}{arXiv:1902.08153}.
+\bibitem{r21} Y. Bhalgat, J. Lee, M. Nagel, T. Blankevoort, N. Kwak. “LSQ+: Improving Low-Bit Quantization Through Learnable Offsets and Better Initialization.” \emph{IEEE/CVF Conference on Computer Vision and Pattern Recognition Workshops (CVPRW)}, pp. 2978–2985, 2020. \href{https://doi.org/10.1109/CVPRW50498.2020.00356}{\nolinkurl{doi:10.1109/CVPRW50498.2020.00356}}.
+\bibitem{r22} M. Nagel, M. van Baalen, T. Blankevoort, M. Welling. “Data-Free Quantization Through Weight Equalization and Bias Correction.” \emph{IEEE/CVF International Conference on Computer Vision (ICCV)}, pp. 1325–1334, 2019. \href{https://doi.org/10.1109/ICCV.2019.00141}{\nolinkurl{doi:10.1109/ICCV.2019.00141}}.
+\bibitem{r23} A. N. Angelopoulos, S. Bates, A. Fisch, L. Lei, T. Schuster. “Conformal Risk Control.” \emph{International Conference on Learning Representations (ICLR)}, 2024. \href{https://arxiv.org/abs/2208.02814}{arXiv:2208.02814}.
+\bibitem{r24} A. N. Angelopoulos, S. Bates. “Conformal Prediction: A Gentle Introduction.” \emph{Foundations and Trends in Machine Learning}, vol. 16, no. 4, pp. 494–591, 2023. \href{https://doi.org/10.1561/2200000101}{\nolinkurl{doi:10.1561/2200000101}}.
+\bibitem{r25} V. Vovk, A. Gammerman, G. Shafer. \emph{Algorithmic Learning in a Random World}. Springer, 2005. \href{https://doi.org/10.1007/b106715}{\nolinkurl{doi:10.1007/b106715}}.
+\bibitem{r26} J. Fu, X. Sun, Z. Wang, K. Fu. “An Anchor-Free Method Based on Feature Balancing and Refinement Network for Multiscale Ship Detection in SAR Images.” \emph{IEEE Transactions on Geoscience and Remote Sensing (TGRS)}, vol. 59, no. 2, pp. 1331–1344, 2021. \href{https://doi.org/10.1109/TGRS.2020.3005151}{\nolinkurl{doi:10.1109/TGRS.2020.3005151}}.
+\bibitem{r27} R. Girshick. “Fast R-CNN.” \emph{IEEE/CVF International Conference on Computer Vision (ICCV)}, pp. 1440–1448, 2015. \href{https://doi.org/10.1109/ICCV.2015.169}{\nolinkurl{doi:10.1109/ICCV.2015.169}}.
+\bibitem{r28} J. Redmon, A. Farhadi. “YOLOv3: An Incremental Improvement.” \href{https://arxiv.org/abs/1804.02767}{arXiv:1804.02767}, 2018.
+\bibitem{r29} C. Yin, N. Bi. “SLA-YOLO: A Lightweight SAR Ship Detection Model.” \emph{Sensors}, vol. 26, no. 19, art. 6317, 2026. \href{https://doi.org/10.3390/s26196317}{\nolinkurl{doi:10.3390/s26196317}}.
+\bibitem{r30} W. Liu, J. Wang, Y. Cheng, G. Xu. “YOLO-MACNet: A Lightweight SAR Ship Detection Model Based on YOLO11.” \emph{Advances in Space Research}, vol. 78, no. 3, pp. 2123–2138, 2026. \href{https://doi.org/10.1016/j.asr.2026.05.023}{\nolinkurl{doi:10.1016/j.asr.2026.05.023}}.
+\end{thebibliography}
